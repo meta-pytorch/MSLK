@@ -173,10 +173,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         launch_fn(Q, K, V, dO, dV, dK, dQ_f32, LSE, D_vec, B, M, N, H, n_M_tiles,
                   q_stride_m, kv_stride_n, do_stride_m, seqstart_q, seqstart_k,
                   total_m, stream)
-          dQ_f32 : [B*M*H*D, 1] float32 scratch (zero it before launch; convert after)
-          dV, dK : [B*N*Hkv*D, 1] float32 (always contiguous output; Hkv = H // heads_per_kv).
+          dQ_f32 : [B*M*H, D] float32 scratch (zero it before launch; convert after)
+          dV, dK : [B*N*Hkv, D] float32 (always contiguous output; Hkv = H // heads_per_kv).
             Under ck_scope_dvdk=True (see that kwarg's definition below), dV/dK
-            are instead PER QUERY HEAD, uncompacted: [B*N*H*D, 1] -- the caller
+            are instead PER QUERY HEAD, uncompacted: [B*N*H, D] -- the caller
             must reduce over the heads_per_kv group to recover the true gradient.
           q_stride_m/kv_stride_n/do_stride_m: row pitch in ROW units
             (real_elem_stride(dim=1) // D) for possibly-non-contiguous Q/K,V/dO
@@ -401,6 +401,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         seqstart_q: fx.Tensor,
         seqstart_k: fx.Tensor,
         total_m: fx.Int32,
+        total_n: fx.Int32,
         batch_size: fx.Int32,
         Bias: fx.Tensor,
         bias_stride_b: fx.Int32,
@@ -426,14 +427,13 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # NOT seq_M_idx (max_seqlen_q, used only for grid/loop sizing) -- see
         # module docstring. Non-varlen: total_m_idx == seq_M_idx.
         total_m_idx = fx.Index(total_m)
-        # dQ_f32's real element count, needed to bound its buffer descriptor for
-        # the atomic-add OOB offset-shift trick (see above
-        # below). total_m_idx is the sum-over-batches row count under varlen
+        # dQ_f32's element count: the size of one deterministic-mode dQ slot.
+        # total_m_idx is the sum-over-batches row count under varlen
         # (B already collapsed to 1 there, see module docstring) but is only the
         # PER-BATCH seq_M_idx under non-varlen -- mirrors _lse_row's own
         # varlen/non-varlen row-pitch split, needs an explicit batch_size factor
         # in the non-varlen case that _lse_row doesn't (LSE is [B,H,M], dQ_f32 is
-        # flat [B*M*H*D]).
+        # [B*M*H, D]).
         if const_expr(varlen):
             dq_total_elems_idx = total_m_idx * n_heads_idx * fx.Index(D)
         else:
@@ -501,8 +501,6 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             # plain pass-through covers the remaining D values.
             return col
 
-        dV_buf = fx.rocdl.make_buffer_tensor(dV)
-        dK_buf = fx.rocdl.make_buffer_tensor(dK)
         LSE_buf = fx.rocdl.make_buffer_tensor(LSE)
         Dvec_buf = fx.rocdl.make_buffer_tensor(D_vec)
 
@@ -548,20 +546,25 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # GQA: Q-side rows (_q_row/_do_row/_lse_row/_dvec_row) are indexed by the
         # per-block query head. K/V (_kv_row) stay indexed by kv_head_idx, derived
         # from head_idx // heads_per_kv.
+        #
+        # Large tensors: the buffer descriptors of Q/dO/dQ and K/V/dK/dV are
+        # rebased to this CTA's sequence (64-bit base, see the *_rsrc setup
+        # below), so these row helpers return rows RELATIVE to q_start/k_start
+        # and only in-sequence offsets are 32-bit.
         def _q_row(q_pos, head_idx):
-            return fx.Int32((q_start + q_pos) * q_stride_m_idx + head_idx)
+            return fx.Int32(q_pos * q_stride_m_idx + head_idx)
 
         def _do_row(q_pos, head_idx):
-            return fx.Int32((q_start + q_pos) * do_stride_m_idx + head_idx)
+            return fx.Int32(q_pos * do_stride_m_idx + head_idx)
 
         def _kv_row(kv_pos):
-            return fx.Int32((k_start + kv_pos) * kv_stride_n_idx + kv_head_idx)
+            return fx.Int32(kv_pos * kv_stride_n_idx + kv_head_idx)
 
         # dV/dK are freshly-allocated contiguous outputs, shaped [B,N,Hkv,D] --
         # row pitch n_kv_heads_idx (NOT kv_stride_n_idx), indexed by kv_head_idx.
         # Packed the SAME way as K/V's own N axis (varlen: k_start-relative).
         def _kv_row_out(kv_pos):
-            return fx.Int32((k_start + kv_pos) * n_kv_heads_idx + kv_head_idx)
+            return fx.Int32(kv_pos * n_kv_heads_idx + kv_head_idx)
 
         # ck_scope_dvdk-only: per-query-head scope, writing dV/dK per QUERY
         # head, uncompacted, into a [B,N,H,D]-sized buffer (row pitch
@@ -569,12 +572,12 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # _kv_row_out performs). The GQA reduction across the heads_per_kv
         # query heads sharing a KV head must happen OUTSIDE this kernel.
         def _kv_row_out_per_qhead(kv_pos):
-            return fx.Int32((k_start + kv_pos) * n_heads_idx + head_idx)
+            return fx.Int32(kv_pos * n_heads_idx + head_idx)
 
         # dQ is a freshly-allocated contiguous output -- always row pitch
         # n_heads_idx (NOT q_stride_m_idx), indexed by the per-q-head head_idx.
         def _q_row_out(q_pos, head_idx):
-            return fx.Int32((q_start + q_pos) * n_heads_idx + head_idx)
+            return fx.Int32(q_pos * n_heads_idx + head_idx)
 
         # LSE layout is [B,H,M] (batch-major, non-varlen) vs packed [1,H,sum_M]
         # under varlen (B collapses to 1 -- packed LSE convention).
@@ -586,17 +589,73 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             return fx.Int32((batch_idx * n_heads_idx + head_idx) * seq_M_idx + q_pos)
 
         # D_vec is a freshly-allocated contiguous tensor -- always row pitch
-        # n_heads_idx regardless of Q's own stride; q_start already unifies both
-        # cases the same way as _q_row_out above.
+        # n_heads_idx regardless of Q's own stride. Unlike _q_row_out it is NOT
+        # rebased, so it stays a global row (q_start + q_pos).
         def _dvec_row(q_pos, head_idx):
-            return _q_row_out(q_pos, head_idx)
+            return fx.Int32((q_start + q_pos) * n_heads_idx + head_idx)
 
         from mslk.flydsl import buffer_ops as _bops
 
-        q_rsrc = _bops.create_buffer_resource(Q)
-        k_rsrc = _bops.create_buffer_resource(K)
-        v_rsrc = _bops.create_buffer_resource(V)
-        do_rsrc = _bops.create_buffer_resource(dO)
+        # Rows in the whole Q-side / K-side tensors (B collapses to 1 under varlen).
+        if const_expr(varlen):
+            q_rows_total = total_m_idx
+            k_rows_total = fx.Index(total_n)
+        else:
+            q_rows_total = fx.Index(batch_size) * seq_M_idx
+            k_rows_total = fx.Index(batch_size) * seq_N_idx
+
+        def _bytes_left(rows_left, row_bytes):
+            # Descriptor size from the rebased base to the end of the tensor,
+            # clamped to what one descriptor holds. Out-of-range offsets (e.g.
+            # the clamped row -1 of an empty sequence) then read 0 / drop the
+            # store instead of touching memory.
+            nbytes = rows_left * row_bytes
+            big = nbytes > fx.Index(0xFFFFFFFF)
+            return big.select(fx.Index(0xFFFFFFFF), nbytes)
+
+        q_rows_left = q_rows_total - q_start
+        k_rows_left = k_rows_total - k_start
+
+        # Byte offsets of this CTA's sequence, in 64-bit index arithmetic.
+        _ELEM_BYTES = 2  # bf16 / f16
+        _dkv_out_heads = (
+            n_heads_idx if const_expr(_use_ck_scope_dvdk) else n_kv_heads_idx
+        )
+        q_seq_bytes = q_start * q_stride_m_idx * fx.Index(D_QK * _ELEM_BYTES)
+        do_seq_bytes = q_start * do_stride_m_idx * fx.Index(D_V * _ELEM_BYTES)
+        k_seq_bytes = k_start * kv_stride_n_idx * fx.Index(D_QK * _ELEM_BYTES)
+        v_seq_bytes = k_start * kv_stride_n_idx * fx.Index(D_V * _ELEM_BYTES)
+        dq_seq_bytes = q_start * n_heads_idx * fx.Index(D * 4)
+        dkv_seq_bytes = k_start * _dkv_out_heads * fx.Index(D * 4)
+
+        q_rsrc = _bops.create_buffer_resource(
+            Q,
+            base_byte_offset=q_seq_bytes,
+            num_records_bytes=_bytes_left(
+                q_rows_left, q_stride_m_idx * fx.Index(D_QK * _ELEM_BYTES)
+            ),
+        )
+        k_rsrc = _bops.create_buffer_resource(
+            K,
+            base_byte_offset=k_seq_bytes,
+            num_records_bytes=_bytes_left(
+                k_rows_left, kv_stride_n_idx * fx.Index(D_QK * _ELEM_BYTES)
+            ),
+        )
+        v_rsrc = _bops.create_buffer_resource(
+            V,
+            base_byte_offset=v_seq_bytes,
+            num_records_bytes=_bytes_left(
+                k_rows_left, kv_stride_n_idx * fx.Index(D_V * _ELEM_BYTES)
+            ),
+        )
+        do_rsrc = _bops.create_buffer_resource(
+            dO,
+            base_byte_offset=do_seq_bytes,
+            num_records_bytes=_bytes_left(
+                q_rows_left, do_stride_m_idx * fx.Index(D_V * _ELEM_BYTES)
+            ),
+        )
 
         # The forward folded Bias into LSE, so P cannot be recomputed without it.
         # Dense [B, H, Mq, Mk]; broadcast shapes are rejected host-side.
@@ -657,10 +716,12 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         from flydsl._mlir.dialects import fly as _fly_d, llvm as _llvm_d
         from flydsl.expr.typing import T as _T
 
-        def _make_raw_f32_rsrc(tensor, num_records_bytes=None):
+        def _make_raw_f32_rsrc(tensor, num_records_bytes=None, base_byte_offset=None):
             base_ptr = _fly_d.extract_aligned_pointer_as_index(
                 _ir_d.Type.parse("!llvm.ptr"), tensor
             )
+            if base_byte_offset is not None:
+                base_ptr = _bops.get_element_ptr(base_ptr, byte_offset=base_byte_offset)
             base_i64 = _llvm_d.PtrToIntOp(_T.i64, base_ptr).result
             lo = ArithValue(base_i64).trunci(_T.i32)
             hi = ArithValue(ArithValue(base_i64).shrui(fx.Int64(32))).trunci(_T.i32)
@@ -679,23 +740,46 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 fx.Int32,
             ).ir_value()
 
-        dq_rsrc = _make_raw_f32_rsrc(dQ_f32)
+        dq_bytes_left = _bytes_left(q_rows_left, n_heads_idx * fx.Index(D * 4))
+        dkv_bytes_left = _bytes_left(k_rows_left, _dkv_out_heads * fx.Index(D * 4))
+        dq_rsrc = _make_raw_f32_rsrc(
+            dQ_f32,
+            num_records_bytes=fx.Int32(dq_bytes_left),
+            base_byte_offset=dq_seq_bytes,
+        )
         # Deterministic dQ uses plain buffer_store (collision-free per-n_tile slot),
         # which needs the ptr<8> descriptor rather than the raw <4xi32> atomic rsrc.
         if const_expr(deterministic):
-            dq_store_rsrc = _bops.create_buffer_resource(dQ_f32)
+            dq_store_rsrc = _bops.create_buffer_resource(
+                dQ_f32,
+                base_byte_offset=n_tile * dq_total_elems_idx * fx.Index(4)
+                + dq_seq_bytes,
+                num_records_bytes=dq_bytes_left,
+            )
         # dV/dK's final store is an atomic-add whenever multiple blocks contribute a
         # partial sum for the same KV-head N-tile: GQA (heads_per_kv>1, per-query-head
         # grid). MHA keeps the plain deterministic store.
         if const_expr(_dvdk_atomic):
-            dv_rsrc = _make_raw_f32_rsrc(dV)
-            dk_rsrc = _make_raw_f32_rsrc(dK)
+            dv_rsrc = _make_raw_f32_rsrc(
+                dV,
+                num_records_bytes=fx.Int32(dkv_bytes_left),
+                base_byte_offset=dkv_seq_bytes,
+            )
+            dk_rsrc = _make_raw_f32_rsrc(
+                dK,
+                num_records_bytes=fx.Int32(dkv_bytes_left),
+                base_byte_offset=dkv_seq_bytes,
+            )
         # Wide plain-store path (see above): needs the
         # ptr<8> ordinary buffer_store descriptor (buffer_ops.buffer_store), distinct
         # from the raw <4xi32> atomic rsrc built above for the GQA-combine path.
         if const_expr(not (_dvdk_atomic and not _use_ck_scope_dvdk)):
-            dv_store_rsrc = _bops.create_buffer_resource(dV)
-            dk_store_rsrc = _bops.create_buffer_resource(dK)
+            dv_store_rsrc = _bops.create_buffer_resource(
+                dV, base_byte_offset=dkv_seq_bytes, num_records_bytes=dkv_bytes_left
+            )
+            dk_store_rsrc = _bops.create_buffer_resource(
+                dK, base_byte_offset=dkv_seq_bytes, num_records_bytes=dkv_bytes_left
+            )
 
         def _load_global_vec_cv(rsrc, row_i32, col_offset_idx, dim):
             flat_elem = fx.Index(row_i32) * fx.Index(dim) + col_offset_idx
@@ -727,16 +811,9 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             fx.copy_atom_call(copy_f32, fx.slice(div_1, (None, 0)), r)
             return fx.memref_load(r, 0)
 
-        def _store_f32_row(buf, row_idx, val):
-            row_sl = fx.slice(buf, (row_idx, None))
-            div_1 = fx.logical_divide(row_sl, fx.make_layout(1, 1))
-            r = fx.make_rmem_tensor(1, fx.Float32)
-            fx.memref_store(val, r, 0)
-            fx.copy_atom_call(store_f32, r, fx.slice(div_1, (None, 0)))
-
         def _store_f32_vec4(rsrc, flat_col_base, vals):
             # One v4f32 buffer_store covering 4 contiguous elements (flat_col_base..+3) instead of 4
-            # scalar _store_f32_row calls. Caller guarantees all 4 are in-bounds
+            # scalar stores. Caller guarantees all 4 are in-bounds
             # (the group-level d_ok/n_ok check already covers r=0..3 uniformly).
             v = Vec.from_elements(vals, fx.Float32)
             _bops.buffer_store(v.ir_value(), rsrc, flat_col_base)
@@ -773,8 +850,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # dq_acc.view(num_N_tiles, B*M*H*D).sum(0) to recover dQ.
         def _store_dq(flat_elem, val_f32, is_valid=None):
             if const_expr(deterministic):
-                row_idx = fx.Int32(n_tile * dq_total_elems_idx + fx.Index(flat_elem))
-                _bops.buffer_store(val_f32, dq_store_rsrc, row_idx)
+                # dq_store_rsrc is rebased to this n_tile's slot and sequence.
+                _bops.buffer_store(val_f32, dq_store_rsrc, flat_elem)
             else:
                 _atomic_add_dq(flat_elem, val_f32)
 
@@ -2176,16 +2253,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                     fastmath=fm,
                                 )
                             )
-                            if const_expr(_dvdk_atomic and not _use_ck_scope_dvdk):
-                                _atomic_add_f32(dk_rsrc, flat_col, dk_scaled)
-                                _atomic_add_f32(
-                                    dv_rsrc, flat_col, Vec(dv_finals[acc_i])[r]
-                                )
-                            else:
-                                _store_f32_row(dK_buf, flat_col, dk_scaled)
-                                _store_f32_row(
-                                    dV_buf, flat_col, Vec(dv_finals[acc_i])[r]
-                                )
+                            _atomic_add_f32(dk_rsrc, flat_col, dk_scaled)
+                            _atomic_add_f32(dv_rsrc, flat_col, Vec(dv_finals[acc_i])[r])
 
     @flyc.jit
     def launch_fn(
@@ -2209,6 +2278,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         seqstart_q: fx.Tensor,
         seqstart_k: fx.Tensor,
         total_m: fx.Int32,
+        total_n: fx.Int32,
         Bias: fx.Tensor,
         bias_stride_b: fx.Int32,
         bias_stride_h: fx.Int32,
@@ -2255,6 +2325,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             seqstart_q,
             seqstart_k,
             total_m,
+            total_n,
             B,
             Bias,
             bias_stride_b,
