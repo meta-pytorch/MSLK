@@ -644,34 +644,37 @@ class RoutingTest(unittest.TestCase):
 
     def test_table_columns(self) -> None:
         for module, _, _ in self.CASES:
-            with self.subTest(op=module.OP):
-                table = module.FWD_ROUTING.table
-                self.assertEqual(table.key_columns, module.KEY_COLUMNS)
-                self.assertEqual(table.bucket_column, module.BUCKET_COLUMN)
-                text = (
-                    importlib.resources.files("mslk.attention.dispatch")
-                    .joinpath(f"tables/{module.OP}.csv")
-                    .read_text()
+            for direction in ("FWD", "BWD"):
+                routing = getattr(module, f"{direction}_ROUTING")
+                self._check_table_columns(module, routing, direction)
+
+    def _check_table_columns(self, module: Any, routing: Any, direction: str) -> None:
+        """The columns of one direction's table (hstu_cross has one per
+        direction; the other ops share one)."""
+        package, resource = routing._table_args[:2]
+        with self.subTest(op=module.OP, direction=direction, table=resource):
+            table = routing.table
+            self.assertEqual(table.key_columns, module.KEY_COLUMNS)
+            self.assertEqual(table.bucket_column, module.BUCKET_COLUMN)
+            text = importlib.resources.files(package).joinpath(resource).read_text()
+            header = text.splitlines()[0].split(",")
+            required = [
+                "gfx",
+                "cu_num",
+                *module.KEY_COLUMNS,
+                module.BUCKET_COLUMN,
+                "backend",
+            ]
+            # Tuned tables add columns after "backend".
+            self.assertEqual(header[: len(required)], required)
+            for name in header[len(required) :]:
+                self.assertTrue(
+                    name in ("us", "err_ratio", "max_abs_err", "tflops", "bw")
+                    or (
+                        name.endswith("_us") and name[: -len("_us")] in module.BACKENDS
+                    ),
+                    name,
                 )
-                header = text.splitlines()[0].split(",")
-                required = [
-                    "gfx",
-                    "cu_num",
-                    *module.KEY_COLUMNS,
-                    module.BUCKET_COLUMN,
-                    "backend",
-                ]
-                # Tuned tables add columns after "backend".
-                self.assertEqual(header[: len(required)], required)
-                for name in header[len(required) :]:
-                    self.assertTrue(
-                        name in ("us", "err_ratio", "max_abs_err", "tflops", "bw")
-                        or (
-                            name.endswith("_us")
-                            and name[: -len("_us")] in module.BACKENDS
-                        ),
-                        name,
-                    )
 
 
 if __name__ == "__main__":

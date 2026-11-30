@@ -4,9 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Each routed HSTU op serves its calls with the backend its tuning table names
-(the cheapest row per backend, forward and backward), and
-``MSLK_DISABLE_AITER_OPS`` sends them back to MSLK.
+"""Each routed HSTU op serves its calls with the backend its tuning tables name
+(the cheapest row per backend, in each direction's table: ``hstu_cross``
+routes forward and backward separately), and ``MSLK_DISABLE_AITER_OPS`` sends
+them back to MSLK.
 """
 
 import math
@@ -84,10 +85,14 @@ CASES: List[Tuple[Any, Callable[[Row], None]]] = [
 ]
 
 
-def _cheapest_rows(module: Any) -> Dict[str, Row]:
-    """The cheapest row of the op's table per backend, on this device."""
+DIRECTIONS = ("FWD", "BWD")
+
+
+def _cheapest_rows(module: Any, direction: str) -> Dict[str, Row]:
+    """The cheapest row per backend of the table of one direction of the op,
+    on this device."""
     gfx, cu_num = device_key(torch.cuda.current_device())
-    table = module.FWD_ROUTING.table
+    table = getattr(module, f"{direction}_ROUTING").table
     columns = table.key_columns + (table.bucket_column,)
     rows = [r for r in table.rows if (r["gfx"], r["cu_num"]) == (gfx, str(cu_num))]
     rows.sort(key=lambda r: math.prod(int(r[c]) for c in columns if r[c].isdigit()))
@@ -108,7 +113,7 @@ class HstuDispatchTest(unittest.TestCase):
     def _spied(self, module: Any, call: Callable[[Row], None], row: Row) -> Dict:
         spies = {}
         patches = []
-        for direction in ("FWD", "BWD"):
+        for direction in DIRECTIONS:
             routing = getattr(module, f"{direction}_ROUTING")
             spies[direction] = {
                 b: mock.Mock(wraps=fn) for b, fn in routing.backends.items()
@@ -125,14 +130,13 @@ class HstuDispatchTest(unittest.TestCase):
 
     def test_follows_its_tuning_table(self) -> None:
         for module, call in CASES:
-            cheapest = _cheapest_rows(module)
-            if not cheapest:
-                continue
-            for expected, row in cheapest.items():
-                with self.subTest(op=module.OP, backend=expected):
-                    spies = self._spied(module, call, row)
-                    for direction, by_backend in spies.items():
-                        for backend, spy in by_backend.items():
+            for direction in DIRECTIONS:
+                for expected, row in _cheapest_rows(module, direction).items():
+                    with self.subTest(
+                        op=module.OP, direction=direction, backend=expected
+                    ):
+                        spies = self._spied(module, call, row)
+                        for backend, spy in spies[direction].items():
                             self.assertEqual(
                                 spy.call_count,
                                 int(backend == expected),
@@ -158,14 +162,12 @@ class HstuDispatchTest(unittest.TestCase):
             (hstu_cross, _cross_call, cross),
         ):
             with self.subTest(op=module.OP):
-                expected = getattr(module, "UNTUNED_DEFAULT", None)
                 spies = self._spied(module, call, row)
                 for direction, by_backend in spies.items():
-                    self.assertEqual(
-                        by_backend[expected or module.FWD_ROUTING.default].call_count,
-                        1,
-                        direction,
-                    )
+                    default = getattr(module, f"{direction}_ROUTING").default
+                    if callable(default):  # depends on the call; see the module
+                        default = module.UNTUNED_DEFAULT
+                    self.assertEqual(by_backend[default].call_count, 1, direction)
 
     def test_untuned_head_counts_take_the_nearest_tuned_ones_choice(self) -> None:
         """A ragged call with a head count the table does not list takes the
@@ -191,7 +193,12 @@ class HstuDispatchTest(unittest.TestCase):
 
     def test_disable_switch_sends_the_op_back_to_mslk(self) -> None:
         for module, call in CASES:
-            rows = {b: r for b, r in _cheapest_rows(module).items() if b != MSLK}
+            rows = {
+                b: r
+                for direction in DIRECTIONS
+                for b, r in _cheapest_rows(module, direction).items()
+                if b != MSLK
+            }
             for backend, row in rows.items():
                 with self.subTest(op=module.OP, backend=backend):
                     try:

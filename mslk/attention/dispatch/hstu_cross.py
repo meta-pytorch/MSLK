@@ -13,12 +13,11 @@
   to 256, gfx950; a backward also needs ``max_q_len``, ``seq_offsets_q``, ``M``
   and ``Out``). Every other call, including empty ones, runs the pure-PyTorch
   reference. It also serves calls ``aiter`` declines.
-- ``aiter``: aiter's varlen flash attention, for the shapes in
-  ``tables/hstu_cross.csv`` (written by ``bench/aiter/tune_hstu_cross.py``) and
-  for calls the table does not cover. Every KV sequence must fit in
-  ``max_seq_len`` and every query sequence in ``max_q_len``; that is not
-  checked (it needs a host sync), and smaller values give wrong outputs or
-  gradients.
+- ``aiter``: aiter's varlen flash attention.
+
+Every KV sequence must fit in ``max_seq_len`` and every query sequence in
+``max_q_len``; that is not checked (it needs a host sync), and smaller values
+give wrong outputs or gradients.
 
 Routings are called as ``ROUTING(q, **op_arguments_except_q)``: ``q`` comes
 first because :class:`~mslk.aiter.routing.OpRouting` takes the device from the
@@ -27,14 +26,17 @@ first argument, and every other argument is passed by its schema name.
 Backward backends return ``[dq, dk]`` when ``shared_kv`` (``dk`` holds dK+dV)
 and ``[dq, dk, dv]`` otherwise.
 
-Table key: head count, head dims, causal, softmax (1) or SiLU (0), shared K/V,
-and the query length rounded up to a power of two (``max_q_len_p2``); bucket:
-``max_kv_len`` (``max_seq_len``).
+Forward and backward route separately: each has its own table,
+``tables/hstu_cross_fwd.csv`` and ``tables/hstu_cross_bwd.csv`` (written by
+``bench/aiter/tune_hstu_cross.py``), and its own default for the calls its
+table does not cover: ``mslk`` for the forward and ``aiter`` for the backward.
+That is safe because every backend's backward takes any backend's forward
+outputs: ``M`` is the base-2 LSE ``[T_q, H]`` (``-inf`` for query rows with no
+keys) and ``Out`` the forward output, whichever backend computed them.
 
-The table does not change routing today: every row picks ``aiter``, which is
-also the default, and the MSLK backend is the reference, which the tuner only
-checks. It records the shapes where aiter was checked against the reference
-and timed, and starts routing once MSLK has a cross kernel to compare.
+Table key, for both: head count, head dims, causal, softmax (1) or SiLU (0),
+shared K/V, and the query length rounded up to a power of two
+(``max_q_len_p2``); bucket: ``max_kv_len`` (``max_seq_len``).
 """
 
 from typing import Any, List, Optional, Sequence, Tuple
@@ -54,7 +56,8 @@ KEY_COLUMNS: Tuple[str, ...] = (
     "max_q_len_p2",
 )
 BUCKET_COLUMN: str = "max_kv_len"
-_TABLE = ("mslk.attention.dispatch", "tables/hstu_cross.csv")
+_FWD_TABLE = ("mslk.attention.dispatch", "tables/hstu_cross_fwd.csv")
+_BWD_TABLE = ("mslk.attention.dispatch", "tables/hstu_cross_bwd.csv")
 
 
 # Backends are imported on first use. MSLK's backend picks its own kernel: the
@@ -162,18 +165,18 @@ def key(
 
 FWD_ROUTING: OpRouting = OpRouting(
     OP,
-    *_TABLE,
+    *_FWD_TABLE,
     key_columns=KEY_COLUMNS,
     bucket_column=BUCKET_COLUMN,
     backends={MSLK: _mslk_fwd, AITER: _aiter_fwd},
     key=key,
     accepts={AITER: aiter_accepts},
-    default=AITER,
+    default=MSLK,
 )
 
 BWD_ROUTING: OpRouting = OpRouting(
     OP,
-    *_TABLE,
+    *_BWD_TABLE,
     key_columns=KEY_COLUMNS,
     bucket_column=BUCKET_COLUMN,
     backends={MSLK: _mslk_bwd, AITER: _aiter_bwd},
