@@ -168,6 +168,7 @@ __configure_mslk_test_rocm () {
     ./attention/hstu/api_test.py
     ./attention/hstu/dispatch_test.py
     ./attention/hstu/flydsl_common_test.py
+    ./attention/hstu/flydsl_cross_varlen_test.py
     ./attention/hstu/flydsl_grouped_bwd_test.py
     ./attention/hstu/flydsl_grouped_test.py
     ./attention/hstu/flydsl_ragged_bwd_test.py
