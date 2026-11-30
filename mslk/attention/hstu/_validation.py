@@ -97,8 +97,10 @@ def _check_qkv(
     v: Optional[torch.Tensor],
     *,
     self_attention: bool,
+    G: int = 1,
 ) -> None:
-    """q, k: [T, H, Dqk]; v: [T_kv, H, Dv]. Same dtype and device."""
+    """q: [T, H, Dqk]; k: [T_kv, H // G, Dqk]; v: [T_kv, H // G, Dv]. Same dtype
+    and device. ``G`` (query heads per K/V head) is 1 for self-attention."""
     for name, t in (("q", q), ("k", k), ("v", v)):
         if t is None:
             continue
@@ -109,10 +111,19 @@ def _check_qkv(
         _check_same_device(t, q, name)
         if t.dtype != q.dtype:
             _fail(f"{name} has dtype {t.dtype}, but q has {q.dtype}")
-    if k.shape[1] != q.shape[1] or k.shape[2] != q.shape[2]:
+    if G < 1:
+        _fail(f"G must be >= 1, got {G}")
+    if q.shape[1] % G:
+        _fail(f"G ({G}) must divide the {q.shape[1]} query heads")
+    if G == 1 and (k.shape[1] != q.shape[1] or k.shape[2] != q.shape[2]):
         _fail(
             f"k must have the heads and head dim of q {tuple(q.shape[1:])}, "
             f"got {tuple(k.shape[1:])}"
+        )
+    if G > 1 and (k.shape[1] != q.shape[1] // G or k.shape[2] != q.shape[2]):
+        _fail(
+            f"k must have H // G = {q.shape[1] // G} heads and the head dim of q "
+            f"({q.shape[2]}), got {tuple(k.shape[1:])}"
         )
     if self_attention and k.shape[0] != q.shape[0]:
         _fail(f"k must have the {q.shape[0]} tokens of q, got {k.shape[0]}")
@@ -306,7 +317,7 @@ def validate_cross_fwd(
     num_targets: Optional[torch.Tensor],
     causal: bool,
 ) -> None:
-    _check_qkv(q, k, v, self_attention=False)
+    _check_qkv(q, k, v, self_attention=False, G=G)
     _cross_v(k, v, shared_kv)
     _check_index(seq_offsets, "seq_offsets", q, min_length=1)
     _check_index(seq_offsets_q, "seq_offsets_q", q, length=seq_offsets.shape[0])
@@ -314,8 +325,6 @@ def validate_cross_fwd(
     _check_float(attn_scale, "attn_scale", q)
     _check_softmax_heads(num_softmax_heads, q.shape[1])
     _check_non_negative(max_seq_len=max_seq_len, max_q_len=max_q_len)
-    if G < 1:
-        _fail(f"G must be >= 1, got {G}")
 
 
 def validate_cross_bwd(
@@ -342,7 +351,7 @@ def validate_cross_bwd(
     enable_tma: bool,
     Out: Optional[torch.Tensor] = None,
 ) -> None:
-    _check_qkv(q, k, v, self_attention=False)
+    _check_qkv(q, k, v, self_attention=False, G=G)
     value = _cross_v(k, v, shared_kv)
     _check_index(seq_offsets, "seq_offsets", q, min_length=1)
     if seq_offsets_q is not None:
@@ -353,8 +362,6 @@ def validate_cross_bwd(
     _check_non_negative(max_seq_len=max_seq_len, stride_mm=stride_mm)
     if max_q_len is not None:
         _check_non_negative(max_q_len=max_q_len)
-    if G < 1:
-        _fail(f"G must be >= 1, got {G}")
     _check_dout(dout, q, (q.shape[0], q.shape[1], value.shape[2]))
     if Out is not None:
         _check_dout(Out, q, dout.shape, "Out")

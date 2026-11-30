@@ -363,6 +363,23 @@ class ValidationTest(unittest.TestCase):
         args = _cross_args()
         args["G"] = 0
         self._raises(op, args, "G must be >= 1")
+        args = _cross_args()
+        args["G"] = 3
+        self._raises(op, args, "must divide")
+        args = _cross_args()
+        args["G"] = 2  # K/V still have H heads, not H // G
+        self._raises(op, args, "H // G")
+
+    def test_cross_gqa_kv_heads(self) -> None:
+        """With G > 1, K and V have H // G heads (query head h reads K/V head
+        h // G)."""
+        args = _cross_args(shared_kv=False)
+        args["G"] = 2
+        args["k"] = _t((T, H // 2, D), META)
+        args["v"] = _t((T, H // 2, D), META)
+        out, M = torch.ops.mslk.hstu_cross_fwd(**args)
+        self.assertEqual(out.shape, (TQ, H, D))
+        self.assertEqual(M.shape, (TQ, H))
 
     def test_grouped(self) -> None:
         op = torch.ops.mslk.hstu_grouped_fwd
