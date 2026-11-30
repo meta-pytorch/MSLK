@@ -3915,7 +3915,7 @@ _ROWWISE_PRESHUFFLE_ROUTING: dict[str, OpRouting] = {
 # serves them with its FlyDSL, CK, CK and CK-tile kernels respectively.
 _ROWWISE_PRESHUFFLE_AITER_SHAPES: tuple[tuple[int, int, int], ...] = (
     (1, 7168, 2048),  # decode
-    (200, 7168, 8192),
+    (128, 7168, 8192),
     (1000, 64, 4096),  # narrow N
     (5000, 2304, 16384),  # prefill, large K
 )

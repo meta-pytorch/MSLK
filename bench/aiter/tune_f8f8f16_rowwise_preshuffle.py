@@ -20,17 +20,15 @@ Example, on four GPUs (run from the repository root):
     HIP_VISIBLE_DEVICES=0,1,2,3 python bench/aiter/tune_f8f8f16_rowwise_preshuffle.py --mp 4
 """
 
-import sys
-
 import torch
-from mslk.aiter import tuning
 from mslk.gemm.dispatch.f8f8f16_rowwise_preshuffle import BACKENDS, OP, ROUTING
 
 # Run as a script, this directory is on sys.path.
 from tune_f8f8bf16_rowwise_preshuffle import (
     F8F8BF16RowwisePreshuffleTuner,
     REPO,
-    with_default_args,
+    tune,
+    UNTUNED,
 )
 
 
@@ -43,12 +41,9 @@ class F8F8F16RowwisePreshuffleTuner(F8F8BF16RowwisePreshuffleTuner):
 
 
 if __name__ == "__main__":
-    sys.argv = with_default_args(sys.argv)
-    tuning.main(
+    tune(
         F8F8F16RowwisePreshuffleTuner(),
-        untune_file=str(
-            REPO / "bench" / "aiter" / "untuned" / "f8f8f16_rowwise_preshuffle.csv"
-        ),
+        untune_file=str(UNTUNED / "f8f8f16_rowwise_preshuffle.csv"),
         tune_file=str(
             REPO
             / "mslk"
