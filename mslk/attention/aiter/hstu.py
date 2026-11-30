@@ -332,6 +332,9 @@ def cross_bwd(
         None,  # alibi_slopes
         False,  # deterministic
     )
+    # Query rows with no keys (an empty KV sequence; M is -inf) get NaN from
+    # aiter; their gradient is zero.
+    dq = torch.where(torch.isfinite(M)[..., None], dq, 0.0)
     if shared:
         return [dq, dk.add_(dv)]
     return [dq, dk, dv]

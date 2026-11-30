@@ -337,6 +337,41 @@ class CrossAiterTest(unittest.TestCase):
             with self.subTest(causal=causal):
                 self._check(128, causal, False, max_kv_len=64, max_q_len=256)
 
+    def test_empty_kv_sequence(self) -> None:
+        """Queries of an empty KV sequence have no keys: zero output, M = -inf
+        and zero gradients (aiter's backward gives NaN for their dq)."""
+        base = make_cross_inputs(
+            4, 128, 32, 2, 1, 64, 64, 0.5, device=torch.device("cuda")
+        )
+        lengths = base["seq_offsets"].diff()
+        lengths[1] = 0
+        keep = torch.cat(
+            [
+                torch.arange(int(a), int(b))
+                for i, (a, b) in enumerate(
+                    zip(base["seq_offsets"][:-1], base["seq_offsets"][1:])
+                )
+                if i != 1
+            ]
+        ).to(base["k"].device)
+        base["k"] = base["k"][keep].contiguous()
+        base["v"] = base["v"][keep].contiguous()
+        base["seq_offsets"] = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+        mine = _leaves(base, ("q", "k", "v"))
+        theirs = _leaves(base, ("q", "k", "v"), torch.float32)
+        args = self._call_args(mine, False)
+        with force_backend(hstu_cross.OP, hstu_cross.AITER):
+            out, M = hstu.cross_hstu_attention(**args)
+            dout = torch.randn_like(out)
+            out.backward(dout)
+        ref_out, ref_M = ref.cross_hstu_attention_ref(**self._call_args(theirs, False))
+        ref_out.backward(dout.float())
+        self.assertTrue(torch.equal(torch.isfinite(M), torch.isfinite(ref_M)))
+        _assert_flash_close(out, ref_out, "out")
+        ref_grads = _grads(theirs)
+        for name, grad in _grads(mine).items():
+            _assert_flash_close(grad, ref_grads[name], f"d{name}", gradient=True)
+
     def test_declines_what_aiter_cannot_compute(self) -> None:
         base = make_cross_inputs(
             4, 128, 32, 2, 1, 64, 64, 0.5, device=torch.device("cuda")
