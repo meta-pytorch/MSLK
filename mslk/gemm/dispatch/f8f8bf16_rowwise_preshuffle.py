@@ -15,9 +15,10 @@
 
 aiter only gets calls that MSLK's kernel computes; calls it rejects (bias, no
 fast accumulation, wrong dtypes or scale counts, ...) still go to it, and so
-fail as before. Nor does aiter get calls it would compute with its 8-wave
-FlyDSL kernels, which are unreliable (see
-``mslk.gemm.aiter.f8f8bf16_rowwise_preshuffle.has_reliable_kernel``).
+fail as before. Nor does aiter get calls it has no tuned config for, or would
+compute with its unreliable 8-wave FlyDSL kernels (see
+``mslk.gemm.aiter.f8f8bf16_rowwise_preshuffle.has_reliable_kernel``), or
+whose scales are not contiguous.
 
 ``mslk::f8f8f16_rowwise_preshuffle`` (FP16 output) is routed the same way, by
 ``mslk/gemm/dispatch/f8f8f16_rowwise_preshuffle.py`` with its own table, from
@@ -112,12 +113,15 @@ def aiter_accepts(
         and w_scale.numel() == N
         and XQ.is_contiguous()
         and WQ.is_contiguous()
+        # aiter reads them as flat arrays; MSLK's kernel copies other layouts.
+        and x_scale.is_contiguous()
+        and w_scale.is_contiguous()
         and XQ.device == WQ.device == x_scale.device == w_scale.device
     ):
         return False
     from mslk.gemm.aiter import f8f8bf16_rowwise_preshuffle as aiter_op
 
-    return aiter_op.has_reliable_kernel(M, N, K)
+    return aiter_op.has_reliable_kernel(XQ.get_device(), M, N, K)
 
 
 def key(

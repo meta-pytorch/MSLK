@@ -27,11 +27,20 @@ tolerance at the largest K. The op allocates its output, so free GPU memory is
 filled with NaN before each check: elements a kernel leaves unwritten fail it
 instead of reading the previous backend's result.
 
-The aiter backend declines the calls aiter would compute with its unreliable
-8-wave FlyDSL kernels (see ``mslk/gemm/dispatch/f8f8bf16_rowwise_preshuffle.py``),
-which then run MSLK's kernel. Timing that as aiter would compare MSLK's kernel
-with itself, so a declined call raises instead: the profile records aiter as
-failing on that shape, and the table keeps MSLK.
+Timing: aiter picks its kernel per M, so one bucket of M can run more than one
+of them. Each candidate is timed on a call at each end of the bucket: one at
+its bound ``M_max`` and one just above the power of two below it (e.g. M = 65
+for M_max = 128), in the same CUDA graph, and is chosen on their total, if at
+least 5% faster than MSLK's kernel (the shared default is 3%). The ``us``
+columns of the table and the profile are that total.
+
+The aiter backend declines the calls aiter has no tuned config for or would
+compute with its unreliable 8-wave FlyDSL kernels (see
+``mslk/gemm/dispatch/f8f8bf16_rowwise_preshuffle.py``), which then run MSLK's
+kernel. Timing that as aiter at the bound would compare MSLK's kernel with
+itself, so a declined call at the bound raises instead: the profile records
+aiter as failing on that shape, and the table keeps MSLK. A declined call at
+the lower end is timed as MSLK's kernel, which is what serves it.
 
 Example, on four GPUs (run from the repository root):
 
@@ -39,8 +48,9 @@ Example, on four GPUs (run from the repository root):
 """
 
 import math
+import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
 import mslk.gemm  # noqa: F401  (registers mslk::f8f8bf16_rowwise_preshuffle)
 import torch
@@ -52,6 +62,23 @@ from mslk.quantize.shuffle import preshuffle_b_mfma
 from mslk.quantize.triton.fp8_quantize import quantize_fp8_row
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+#: Speed-up over MSLK's kernel needed to choose aiter, above the shared
+#: default of 3%: closer shapes flip between runs, and a bucket also runs M
+#: values its two timed calls do not cover.
+MIN_IMPROVEMENT_PCT = 5.0
+
+
+def with_default_args(argv: List[str]) -> List[str]:
+    """``argv`` with this op's defaults first, so that explicit flags win."""
+    return [argv[0], "--min_improvement_pct", str(MIN_IMPROVEMENT_PCT), *argv[1:]]
+
+
+def lower_end(M: int) -> int:
+    """The M at the lower end of the bucket bounded by ``M``, timed with it:
+    one more than the power of two below ``M`` (``M`` itself for M <= 2)."""
+    return (1 << ((M - 1).bit_length() - 1)) + 1 if M > 2 else M
 
 
 def unshuffle(WQ: torch.Tensor) -> torch.Tensor:
@@ -78,16 +105,23 @@ class F8F8BF16RowwisePreshuffleTuner(OpTuner):
         w = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
         xq, x_scale = quantize_fp8_row(x)
         wq, w_scale = quantize_fp8_row(w)
-        return {
+        inputs = {
             "XQ": xq,
             "WQ": preshuffle_b_mfma(wq),
             "x_scale": x_scale,
             "w_scale": w_scale,
         }
+        M_lo = lower_end(M)
+        if M_lo != M:
+            inputs["XQ_lo"], inputs["x_scale_lo"] = xq[:M_lo], x_scale[:M_lo]
+        return inputs
 
     def run(self, inputs: Dict[str, Any]) -> torch.Tensor:
+        op = getattr(torch.ops.mslk, self.op)
         args = (inputs["XQ"], inputs["WQ"], inputs["x_scale"], inputs["w_scale"])
         XQ, WQ = args[0], args[1]
+        if "XQ_lo" in inputs:
+            op(inputs["XQ_lo"], WQ, inputs["x_scale_lo"], inputs["w_scale"])
         # Graph capture, which the timing replays, skips these.
         if not torch.cuda.is_current_stream_capturing():
             forced = choose_backend(
@@ -103,7 +137,7 @@ class F8F8BF16RowwisePreshuffleTuner(OpTuner):
                 device=XQ.device,
                 dtype=self.dtype,
             )
-        return getattr(torch.ops.mslk, self.op)(*args)
+        return op(*args)
 
     def reference(self, shape: Row, inputs: Dict[str, Any]) -> torch.Tensor:
         xq, wq = inputs["XQ"], unshuffle(inputs["WQ"])
@@ -111,15 +145,22 @@ class F8F8BF16RowwisePreshuffleTuner(OpTuner):
         return (xq.float() @ wq.float().T) * x_scale[:, None] * w_scale
 
     def flops(self, shape: Row) -> float:
-        return 2.0 * int(shape["M_max"]) * int(shape["N"]) * int(shape["K"])
+        N, K = int(shape["N"]), int(shape["K"])
+        return sum(2.0 * M * N * K for M in self._timed_ms(shape))
 
     def bytes_moved(self, shape: Row) -> float:
-        M, N, K = int(shape["M_max"]), int(shape["N"]), int(shape["K"])
+        N, K = int(shape["N"]), int(shape["K"])
         # FP8 operands, FP32 scales (one per row of each), 16-bit output.
-        return (M + N) * K + 4 * (M + N) + 2 * M * N
+        return sum((M + N) * K + 4 * (M + N) + 2 * M * N for M in self._timed_ms(shape))
+
+    @staticmethod
+    def _timed_ms(shape: Row) -> Tuple[int, ...]:
+        M = int(shape["M_max"])
+        return (M,) if lower_end(M) == M else (M, lower_end(M))
 
 
 if __name__ == "__main__":
+    sys.argv = with_default_args(sys.argv)
     tuning.main(
         F8F8BF16RowwisePreshuffleTuner(),
         untune_file=str(

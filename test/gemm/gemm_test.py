@@ -3915,7 +3915,7 @@ _ROWWISE_PRESHUFFLE_ROUTING: dict[str, OpRouting] = {
 # serves them with its FlyDSL, CK, CK and CK-tile kernels respectively.
 _ROWWISE_PRESHUFFLE_AITER_SHAPES: tuple[tuple[int, int, int], ...] = (
     (1, 7168, 2048),  # decode
-    (100, 8192, 8192),
+    (200, 7168, 8192),
     (1000, 64, 4096),  # narrow N
     (5000, 2304, 16384),  # prefill, large K
 )
@@ -3969,8 +3969,10 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
             ]
             # "default" uses the op's routing, which sends the shapes in its
             # tuning table to aiter or MSLK's kernel; "mslk" forces MSLK's
-            # kernel, the fallback, on every shape.
-            for backend in ("default", "mslk")
+            # kernel, the fallback, on every shape; "aiter" forces aiter on
+            # every shape it accepts (MSLK's kernel serves the others), so its
+            # path stays tested whatever the tables route.
+            for backend in ("default", "mslk", "aiter")
         ]
     )
     def test_gemm(
@@ -3978,6 +3980,8 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
     ) -> None:
         from mslk.quantize.shuffle import preshuffle_b_mfma
 
+        if backend == "aiter" and not is_aiter_available():
+            self.skipTest("requires the pinned aiter")
         # Checked as the ops' tuning scripts check them. Scaling the weights by
         # 1/sqrt(K) leaves their FP8 values unchanged (the factor goes into
         # w_scale) and makes outputs unit-scale at every K, so atol = 1e-3 and
@@ -3994,22 +3998,23 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
             else contextlib.nullcontext()
         ):
             out = getattr(torch.ops.mslk, op)(*inputs)
+            served = _ROWWISE_PRESHUFFLE_ROUTING[op].backend_for(*inputs)
 
         self.assertEqual(out.dtype, dtype)
         ref = self._reference(xq, wq, x_scale, w_scale)
         rtol = 1e-2 if dtype == torch.bfloat16 else 2e-3
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=rtol)
-        if (
-            backend == "default"
-            and (M, N, K) in _ROWWISE_PRESHUFFLE_AITER_SHAPES
-            and is_aiter_enabled(op)
-        ):
-            self.assertEqual(
-                _ROWWISE_PRESHUFFLE_ROUTING[op].backend_for(*inputs),
-                "aiter",
-                "the tuning table no longer routes this shape to aiter; replace "
-                "it in _ROWWISE_PRESHUFFLE_AITER_SHAPES with one it does",
-            )
+        if (M, N, K) in _ROWWISE_PRESHUFFLE_AITER_SHAPES:
+            if backend == "default" and is_aiter_enabled(op):
+                self.assertEqual(
+                    served,
+                    "aiter",
+                    "the tuning table no longer routes this shape to aiter; "
+                    "replace it in _ROWWISE_PRESHUFFLE_AITER_SHAPES with one it "
+                    "does",
+                )
+            if backend == "aiter" and is_aiter_available():
+                self.assertEqual(served, "aiter")
 
     def test_padded_weight_follows_inplace_update(self) -> None:
         # The padded weight is cached per weight tensor; an in-place update
@@ -4104,10 +4109,12 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
         [("f8f8bf16_rowwise_preshuffle",), ("f8f8f16_rowwise_preshuffle",)]
     )
     @skipUnlessGfxArch("gfx950")
-    def test_aiter_declines_its_unreliable_kernels(self, op: str) -> None:
-        # For M, N, K = 16384, 3584, 7168, aiter's configs pick one of its 8-wave
-        # FlyDSL kernels, which return wrong elements on some runs: even forced,
-        # aiter does not get the call. It does get an ordinary one.
+    def test_aiter_declines_what_it_does_not_compute_reliably(self, op: str) -> None:
+        # Even forced, aiter does not get: shapes it has no tuned config for,
+        # where its default kernel can raise (33 x 1040 x 4160, 1 x 80 x 192,
+        # K = 64); a shape its configs give one of its 8-wave FlyDSL kernels,
+        # which return wrong elements on some runs (16384 x 3584 x 7168); or
+        # non-contiguous scales. It does get an ordinary call.
         if not is_aiter_available():
             self.skipTest("requires the pinned aiter")
 
@@ -4120,9 +4127,23 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
             )
 
         routing = _ROWWISE_PRESHUFFLE_ROUTING[op]
+        xq, wq, x_scale, w_scale = inputs(16, 7168, 2048)
+        strided_x_scale = torch.ones(16, 2, device=self.device)[:, 0]
+        strided_w_scale = torch.ones(7168, 2, device=self.device)[:, 0]
         with force_backend(op, "aiter"):
+            for shape in ((33, 1040, 4160), (1, 80, 192), (16, 256, 64)):
+                with self.subTest(shape=shape):
+                    self.assertEqual(routing.backend_for(*inputs(*shape)), "mslk")
+                    # Served by MSLK's kernel instead of raising.
+                    getattr(torch.ops.mslk, op)(*inputs(*shape))
             self.assertEqual(routing.backend_for(*inputs(16384, 3584, 7168)), "mslk")
-            self.assertEqual(routing.backend_for(*inputs(1, 7168, 2048)), "aiter")
+            self.assertEqual(
+                routing.backend_for(xq, wq, strided_x_scale, w_scale), "mslk"
+            )
+            self.assertEqual(
+                routing.backend_for(xq, wq, x_scale, strided_w_scale), "mslk"
+            )
+            self.assertEqual(routing.backend_for(xq, wq, x_scale, w_scale), "aiter")
 
     @parameterized.expand(
         [("f8f8bf16_rowwise_preshuffle",), ("f8f8f16_rowwise_preshuffle",)]
