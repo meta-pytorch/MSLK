@@ -295,5 +295,56 @@ class FlydslCrossVarlenTest(unittest.TestCase):
             self.assertFalse(cross_varlen.supports(q, **args))
 
 
+@unittest.skipUnless(_flydsl_gpu(), "requires ROCm, gfx950 and FlyDSL")
+class CrossBackendPairsTest(unittest.TestCase):
+    """Forward and backward route separately, so every backend's backward must
+    take every backend's forward outputs (M and Out), including on query rows
+    with no keys."""
+
+    def setUp(self) -> None:
+        from mslk.aiter.common import is_aiter_enabled
+
+        if not is_aiter_enabled(hstu_cross.OP):
+            self.skipTest("requires the pinned aiter, enabled for the op")
+
+    def test_every_backward_takes_every_forward(self) -> None:
+        cases = {
+            "plain": (_inputs([40, 70, 33], [300, 120, 50]), False),
+            "empty KV sequence": (_inputs([20, 30, 25], [100, 0, 60]), False),
+            "causal, queries longer than KV": (_inputs([200, 70], [64, 300]), True),
+        }
+        for name, (base, causal) in cases.items():
+            args = _call_args(base, causal=causal)
+            q = args.pop("q")
+            dout = torch.randn(q.shape[0], q.shape[1], 64, device=_CUDA, dtype=q.dtype)
+            theirs = _leaves(base, torch.float32)
+            ref_out, _ = ref.cross_hstu_attention_ref(
+                **_call_args(theirs, causal=causal)
+            )
+            ref_out.backward(dout.float())
+            expected = _grads(theirs)
+            for fwd_backend, fwd in hstu_cross.FWD_ROUTING.backends.items():
+                out, M = fwd(q, **args)
+                bwd_args = {
+                    **{n: args[n] for n in ("k", "v", "seq_offsets", "attn_scale",
+                                            "max_seq_len", "alpha", "max_q_len",
+                                            "seq_offsets_q", "num_targets", "causal",
+                                            "shared_kv", "G", "num_softmax_heads",
+                                            "truncate_method")},
+                    "dout": dout, "M": M, "Delta": None, "stride_mm": M.stride(0),
+                    "enable_tma": True, "Out": out,
+                }  # fmt: skip
+                for bwd_backend, bwd in hstu_cross.BWD_ROUTING.backends.items():
+                    with self.subTest(name, fwd=fwd_backend, bwd=bwd_backend):
+                        dq, dk, dv = bwd(q, **bwd_args)
+                        for grad_name, grad in (("q", dq), ("k", dk), ("v", dv)):
+                            _assert_close(
+                                grad,
+                                expected[grad_name],
+                                f"d{grad_name}",
+                                gradient=True,
+                            )
+
+
 if __name__ == "__main__":
     unittest.main()
