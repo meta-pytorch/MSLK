@@ -7,9 +7,12 @@
 """OpRouting for FMHA: selects AITER for shapes where it is faster.
 
 The tuning table (``tables/fmha.csv``) is written by
-``bench/aiter/tune_fmha.py`` and maps (head_dim, dtype, num_heads, seqlen_kv)
-x seqlen_q to either ``mslk`` (CK/FlyDSL via the existing priority list) or
-``aiter``.
+``bench/aiter/tune_fmha.py`` and maps
+(head_dim, dtype, num_heads, num_kv_heads, causal, seqlen_kv) x seqlen_q
+to either ``mslk`` (CK/FlyDSL via the existing priority list) or ``aiter``.
+
+This is routing infrastructure only; the table ships empty until
+``bench/aiter/tune_fmha.py`` populates it with per-shape benchmarks.
 """
 
 import functools
@@ -26,18 +29,27 @@ def _load_table() -> ShapeTable:
     return ShapeTable.from_package(
         "mslk.attention.fmha.routing",
         "tables/fmha.csv",
-        key_columns=("head_dim", "dtype", "num_heads", "seqlen_kv"),
+        key_columns=(
+            "head_dim",
+            "dtype",
+            "num_heads",
+            "num_kv_heads",
+            "causal",
+            "seqlen_kv",
+        ),
         bucket_column="seqlen_q_max",
     )
 
 
 def should_use_aiter(
     head_dim: int,
-    dtype: "torch.dtype",
+    dtype: torch.dtype,
     num_heads: int,
+    num_kv_heads: int,
+    causal: bool,
     seqlen: int,
     seqlen_kv: int,
-    device: "torch.device",
+    device: torch.device,
 ) -> bool:
     """Return True when the tuning table prefers AITER for this shape."""
     try:
@@ -56,7 +68,14 @@ def should_use_aiter(
             OP,
             _load_table,
             device_index,
-            (head_dim, str(dtype), num_heads, seqlen_kv),
+            (
+                head_dim,
+                str(dtype),
+                num_heads,
+                num_kv_heads,
+                int(causal),
+                seqlen_kv,
+            ),
             seqlen,
         )
         return name == AITER
