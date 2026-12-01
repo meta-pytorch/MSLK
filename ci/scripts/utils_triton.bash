@@ -74,7 +74,10 @@ install_triton_pip () {
     echo ""
   fi
 
-  # NOTE: Install pytorch-triton from nightly with commit SHA that follows the
+  # shellcheck disable=SC2155
+  local env_prefix=$(env_name_or_prefix "${env_name}")
+
+  # NOTE: Install pytorch-triton-rocm from nightly with commit SHA that follows the
   # version tracked in FB internal (/third-party/tp2/triton/2.0.x/METADATA.bzl)
   # as close as possible.
   #
@@ -88,15 +91,12 @@ install_triton_pip () {
   # https://github.com/pytorch/pytorch/blob/main/.ci/docker/ci_commit_pins/triton.txt
   # https://github.com/pytorch/pytorch/pull/153951
   # https://github.com/pytorch/pytorch/pull/168096
-  local triton_version="nightly/3.6.0+git5261b273"
-
   # BUILD_VARIANT is provided by the github workflow file
   if [ "$BUILD_VARIANT" == "cuda" ]; then
-    echo "[BUILD] Installing pytorch-triton ${triton_version} from PIP ..."
-    # shellcheck disable=SC2086
-    install_from_pytorch_pip "${env_name}" pytorch-triton "${triton_version}" || return 1
+    echo "[BUILD] Using the Triton dependency installed with PyTorch ..."
 
   elif [ "$BUILD_VARIANT" == "rocm" ]; then
+    local triton_version="nightly/3.6.0+git5261b273"
     echo "[BUILD] Installing pytorch-triton-rocm ${triton_version} from PIP ..."
     # shellcheck disable=SC2086
     install_from_pytorch_pip "${env_name}" pytorch-triton-rocm "${triton_version}" || return 1
@@ -110,8 +110,9 @@ install_triton_pip () {
   (test_python_import_package "${env_name}" triton) || return 1
 
   echo "[CHECK] Printing out the pytorch-triton version ..."
-  # shellcheck disable=SC2086,SC2155
-  installed_pytorch_triton_version=$(conda run ${env_prefix} python -c "import triton; print(triton.__version__)")
+  local installed_pytorch_triton_version
+  # shellcheck disable=SC2086
+  installed_pytorch_triton_version=$(conda run ${env_prefix} python -c "import triton; print(triton.__version__)") || return 1
   echo "################################################################################"
   echo "[CHECK] The installed VERSION of pytorch-triton is: ${installed_pytorch_triton_version}"
   echo "################################################################################"
