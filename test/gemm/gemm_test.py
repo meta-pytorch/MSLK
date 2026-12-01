@@ -4341,10 +4341,14 @@ class FlyDSLRowwiseTest(unittest.TestCase):
             getattr(torch.ops.mslk, op), inputs, test_utils=("test_faketensor",)
         )
 
-    def test_rejects_what_ck_rejects(self) -> None:
+    # The second shape is one the tuning table routes to aiter, so that the
+    # routing's acceptance check is held to the same rules as MSLK's kernel.
+    @parameterized.expand([((16, 256, 512),), (next(iter(_FP8_ROWWISE_AITER_SHAPES)),)])
+    def test_rejects_what_ck_rejects(self, shape: tuple[int, int, int]) -> None:
+        M, N, K = shape
         op = torch.ops.mslk.f8f8bf16_rowwise
-        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
-        bias = torch.zeros(256, dtype=torch.bfloat16, device=self.device)
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
+        bias = torch.zeros(N, dtype=torch.bfloat16, device=self.device)
         with self.assertRaisesRegex(RuntimeError, "fused bias"):
             op(xq, wq, x_scale, w_scale, bias)
         with self.assertRaisesRegex(RuntimeError, "fused bias"):
@@ -4361,10 +4365,15 @@ class FlyDSLRowwiseTest(unittest.TestCase):
             op(xq.float(), wq.float(), x_scale, w_scale)
 
     @skipUnlessGfxArch("gfx950")
-    def test_fnuz_on_gfx950_names_the_override(self) -> None:
+    @parameterized.expand([((16, 256, 512),), (next(iter(_FP8_ROWWISE_AITER_SHAPES)),)])
+    def test_fnuz_on_gfx950_names_the_override(
+        self, shape: tuple[int, int, int]
+    ) -> None:
         # MSLK_ROCM_FORCE_FP8FNUZ_TYPE makes MSLK's quantizers emit fnuz on
-        # gfx950, whose kernels read OCP FP8; the error has to say so.
-        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
+        # gfx950, whose kernels read OCP FP8; the error has to say so. The
+        # second shape is one the tuning table routes to aiter.
+        M, N, K = shape
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
         fnuz = torch.float8_e4m3fnuz
         xq, wq = xq.view(torch.int8).view(fnuz), wq.view(torch.int8).view(fnuz)
         with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):
