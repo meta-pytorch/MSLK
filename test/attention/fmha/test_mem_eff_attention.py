@@ -649,7 +649,9 @@ def test_unsupported_outer_stride_alignment(misaligned_arg: str):
 
     for op in (fmha.flash.FwOp, fmha.flash.BwOp):
         reasons = op.not_supported_reasons(inp)
-        assert any(f"{misaligned_arg}.stride(1) % 8 != 0" in r for r in reasons), reasons
+        assert any(f"{misaligned_arg}.stride(1) % 8 != 0" in r for r in reasons), (
+            reasons
+        )
 
 
 @sm75_or_better_only
