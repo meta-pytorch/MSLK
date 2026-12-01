@@ -817,7 +817,8 @@ def _uniform_row_pitch_reason(
         return f"{name}'s last dim (head_dim) must be stride-1"
     if allow_broadcast_heads and t.stride(-2) == 0:
         return None
-    if t.stride(-2) != D:
+    # Single head: stride(-2) is unused, any value is fine.
+    if t.shape[-2] > 1 and t.stride(-2) != D:
         return f"{name}'s head axis must be flat relative to head_dim (stride(-2) == D)"
     if t.stride(-3) % D != 0:
         return f"{name}'s row pitch (stride(-3)) must be a multiple of head_dim"
