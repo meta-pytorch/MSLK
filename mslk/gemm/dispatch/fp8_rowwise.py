@@ -153,17 +153,24 @@ def _key(
 
 
 def _routing(
-    op: str, table: str, backends: Dict[str, Callable[..., object]]
+    op: str,
+    table: str,
+    backends: Dict[str, Callable[..., object]],
+    accepts: Callable[..., bool],
+    key_columns: Tuple[str, ...] = ("N", "K"),
+    key: Callable[..., Tuple[Sequence[object], int]] = _key,
 ) -> OpRouting:
-    accepts = _accepts_out if op == OUT_OP else _accepts
+    """``op``'s routing: MSLK's kernel, plus the aiter ``backends`` for the
+    calls ``accepts`` passes. The table is keyed by ``key_columns`` and M,
+    bucketed, which ``key`` reads from a call."""
     return OpRouting(
         op,
         "mslk.gemm.dispatch",
         table,
-        key_columns=("N", "K"),
+        key_columns=key_columns,
         bucket_column="M_max",
         backends={MSLK: _mslk(op), **backends},
-        key=_key,
+        key=key,
         accepts={name: accepts for name in backends},
     )
 
@@ -177,6 +184,7 @@ ROUTINGS: Dict[str, OpRouting] = {
             AITER_CK: _aiter("ck", torch.bfloat16),
             AITER_TRITON: _aiter("triton", torch.bfloat16),
         },
+        _accepts,
     ),
     "f8f8f16_rowwise": _routing(
         "f8f8f16_rowwise",
@@ -185,9 +193,13 @@ ROUTINGS: Dict[str, OpRouting] = {
             AITER_CK: _aiter("ck", torch.float16),
             AITER_TRITON: _aiter("triton", torch.float16),
         },
+        _accepts,
     ),
     OUT_OP: _routing(
-        OUT_OP, "tables/fp8_rowwise_out.csv", {AITER_TRITON: _aiter_triton_out}
+        OUT_OP,
+        "tables/fp8_rowwise_out.csv",
+        {AITER_TRITON: _aiter_triton_out},
+        _accepts_out,
     ),
 }
 
