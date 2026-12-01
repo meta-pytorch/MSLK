@@ -286,6 +286,45 @@ class FlydslCrossVarlenTest(unittest.TestCase):
                     hstu_cross.BWD_ROUTING(base["q"], **case)
                 self.assertEqual(ref_bwd.call_count, 1)
 
+    def test_backward_too_large_for_flydsl_goes_to_aiter_or_the_reference(self) -> None:
+        """A backward whose fp32 scratch would not fit goes to aiter when it can
+        take the call, else to the reference, instead of running out of memory."""
+        from mslk.aiter.common import is_aiter_enabled
+
+        base = _inputs([40, 70, 33], [300, 120, 50])
+        args = _call_args(base)
+        with force_backend(hstu_cross.OP, MSLK):
+            out, M = hstu.cross_hstu_attention_fwd(**args)
+        bwd = {
+            "dout": torch.randn_like(out), "k": args["k"], "v": args["v"],
+            "seq_offsets": args["seq_offsets"], "attn_scale": args["attn_scale"],
+            "max_seq_len": args["max_seq_len"], "alpha": args["alpha"],
+            "max_q_len": args["max_q_len"], "seq_offsets_q": args["seq_offsets_q"],
+            "num_targets": None, "causal": False, "shared_kv": False, "G": 1,
+            "num_softmax_heads": 2, "M": M, "Delta": None, "stride_mm": 0,
+            "truncate_method": "none", "enable_tma": True, "Out": out,
+        }  # fmt: skip
+        self.assertTrue(cross_varlen.backward_fits(base["q"], **bwd))
+        expected = "aiter" if is_aiter_enabled(hstu_cross.OP) else "reference"
+        spies = {
+            "flydsl": mock.patch.object(
+                cross_varlen, "cross_bwd", wraps=cross_varlen.cross_bwd
+            ),
+            "reference": mock.patch.object(
+                _reference_backend, "cross_bwd", wraps=_reference_backend.cross_bwd
+            ),
+        }
+        with (
+            mock.patch.object(cross_varlen, "backward_fits", return_value=False),
+            force_backend(hstu_cross.OP, MSLK),
+            spies["flydsl"] as flydsl,
+            spies["reference"] as reference,
+        ):
+            grads = hstu_cross.BWD_ROUTING(base["q"], **bwd)
+        self.assertEqual(flydsl.call_count, 0)
+        self.assertEqual(reference.call_count, int(expected == "reference"))
+        self.assertTrue(all(torch.isfinite(g).all() for g in grads))
+
     def test_other_architectures_run_the_reference(self) -> None:
         base = _inputs([40, 70, 33], [300, 120, 50])
         args = _call_args(base)

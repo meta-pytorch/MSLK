@@ -91,6 +91,32 @@ def supports(
     return is_flydsl_available()
 
 
+def backward_fits(
+    q: torch.Tensor,
+    *,
+    k: torch.Tensor,
+    v: Optional[torch.Tensor],
+    shared_kv: bool = False,
+    **_: Any,
+) -> bool:
+    """Whether the FlyDSL backward's fp32 scratch fits in the memory available
+    now (free on the device plus what PyTorch has cached but not allocated).
+
+    The kernel accumulates dK and dV in fp32 for every query head (before
+    reducing GQA heads) and dQ in fp32, possibly split, at its compute head dim:
+    about ``4 * H * D * 2 * (T_kv + T_q)`` bytes, several times the inputs at
+    long KV (e.g. 58 GiB for 30M KV tokens with 4 heads at D=128)."""
+    value = k if (shared_kv or v is None) else v
+    head_dim = max(q.shape[2], value.shape[2])
+    compute_dim = next(d for d in (64, 128, _HEAD_DIM_MAX) if d >= head_dim)
+    need = 4 * q.shape[1] * compute_dim * 2 * (k.shape[0] + q.shape[0])
+    free, _ = torch.cuda.mem_get_info(q.device)
+    cached = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(
+        q.device
+    )
+    return need <= free + cached
+
+
 def _register_backward_op() -> None:
     """Register ``mslk_flydsl::fmha_bwd`` (from ``mslk.attention.fmha``).
 

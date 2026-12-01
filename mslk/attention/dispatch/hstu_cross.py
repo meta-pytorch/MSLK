@@ -12,7 +12,9 @@
   (softmax heads, no truncation or causal targets, f16/bf16, even head dims up
   to 256, gfx950; a backward also needs ``max_q_len``, ``seq_offsets_q``, ``M``
   and ``Out``). Every other call, including empty ones, runs the pure-PyTorch
-  reference. It also serves calls ``aiter`` declines.
+  reference, except a backward whose fp32 scratch would not fit in memory,
+  which goes to ``aiter`` when it can take it. It also serves calls ``aiter``
+  declines.
 - ``aiter``: aiter's varlen flash attention.
 
 Every KV sequence must fit in ``max_seq_len`` and every query sequence in
@@ -76,7 +78,14 @@ def _mslk_bwd(q: torch.Tensor, **kwargs: Any) -> List[torch.Tensor]:
     from mslk.attention.flydsl.hstu import cross_varlen
 
     if cross_varlen.supports(q, **kwargs):
-        return cross_varlen.cross_bwd(q, **kwargs)
+        if cross_varlen.backward_fits(q, **kwargs):
+            return cross_varlen.cross_bwd(q, **kwargs)
+        # Too large for the FlyDSL backward's fp32 scratch (the reference would
+        # not fit either): aiter's backward, if it can take the call.
+        from mslk.aiter.common import is_aiter_enabled
+
+        if is_aiter_enabled(OP) and aiter_accepts(q, **kwargs):
+            return _aiter_bwd(q, **kwargs)
     from mslk.attention.hstu import _reference_backend
 
     return _reference_backend.cross_bwd(q, **kwargs)
