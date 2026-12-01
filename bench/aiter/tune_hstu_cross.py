@@ -12,16 +12,27 @@ attention on the shapes in ``bench/aiter/untuned/hstu_cross.csv`` and updates
 ``mslk/attention/dispatch/tables/hstu_cross_{fwd,bwd}.csv`` (see
 :mod:`mslk.aiter.tuning`). Needs the pinned aiter and a gfx950 GPU.
 
-The forward and backward route separately, so each is tuned on its own:
+The forward and backward route separately, so each is tuned on its own.
 
-- forward: the op's output and ``M`` are checked (``M`` must be ``-inf``
-  exactly where the reference has no keys);
-- backward: fed the reference's ``M`` and ``Out``, the gradients are checked.
+Inputs: up to ``BATCH`` sequences per shape (fewer when K, V or Q would exceed
+``MAX_ELEMENTS``), lengths in ``[max / 2, max]``, softmax heads. The batch is
+production-sized because it decides the winner: at a few sequences aiter's
+forward is faster at every KV length, at hundreds MSLK's is faster at short KV.
 
-Shapes are synthetic: up to ``BATCH`` sequences, lengths in ``[max / 2, max]``,
-softmax heads. Gradients are divided by the reference's largest magnitude; the
-tolerance (atol 4e-3, rtol 1.6e-2) allows for flash kernels rounding
-probabilities to bf16.
+Correctness is checked on the first ``CHECK_SEQS`` sequences (fewer when their
+reference would exceed ``MAX_SCORES`` scores), against the pure-PyTorch
+reference in fp32. Sequences are independent, so their outputs and gradients
+are exact references for the full call. Each output must be within
+``MAX_REL_L2`` relative L2 error (as the T4 harness checks), and every element
+within ``ELEMENT_TOL`` of the output's largest magnitude (``M_TOL`` for ``M``),
+which catches localized errors without failing a flash kernel on single
+elements rounded through bf16. ``M`` must also be ``-inf`` exactly on the query
+rows with no keys. The driver's ``err_ratio`` and ``max_abs_err`` columns are in
+units of these limits (1 = at the limit).
+
+- forward: checks the output and ``M``;
+- backward: fed ``M`` and ``Out`` from MSLK's forward (any backend's forward
+  outputs are valid backward inputs), checks the gradients.
 
     python bench/aiter/tune_hstu_cross.py                    # both directions
     python bench/aiter/tune_hstu_cross.py --direction bwd    # one direction
@@ -34,11 +45,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import mslk.attention.hstu  # noqa: F401  (registers the HSTU ops)
 import torch
 from mslk.aiter import tuning
+from mslk.aiter.routing import force_backend, MSLK
 from mslk.aiter.tuning import OpTuner, Row
 from mslk.attention.dispatch.hstu_cross import BACKENDS, BUCKET_COLUMN, KEY_COLUMNS, OP
 from mslk.attention.hstu import _torch_ref
@@ -50,10 +62,23 @@ TABLES = REPO / "mslk" / "attention" / "dispatch" / "tables"
 DIRECTION_ENV = "MSLK_TUNE_HSTU_CROSS_DIRECTION"
 DIRECTIONS = ("fwd", "bwd")
 
-#: Sequences per tuned shape, fewer for the largest so the reference fits.
-BATCH: int = 16
-#: Score elements (Lq x Lkv x H) per shape that the batch is capped to.
+#: Sequences per timed shape (the low end of production batches).
+BATCH: int = 512
+#: Elements of K, V or Q per shape that the batch is capped to.
+MAX_ELEMENTS: int = 1 << 32
+#: Sequences whose outputs and gradients are checked against the reference.
+CHECK_SEQS: int = 16
+#: Score elements (Lq x Lkv x H) of the checked sequences, for the reference.
 MAX_SCORES: int = 1 << 31
+#: Relative L2 error per output.
+MAX_REL_L2: float = 2e-2
+#: Error per element, relative to the output's largest reference magnitude.
+ELEMENT_TOL: float = 0.1
+#: Error per element of M (base-2 log-sum-exp).
+M_TOL: float = 0.05
+#: Smallest scale an output is measured against, as a fraction of the call's
+#: largest output (RMS for the L2 error, magnitude per element).
+SCALE_FLOOR: float = 0.1
 
 
 def _offsets(lengths: torch.Tensor) -> torch.Tensor:
@@ -62,16 +87,40 @@ def _offsets(lengths: torch.Tensor) -> torch.Tensor:
     return offsets
 
 
-def _scales(tensors: List[torch.Tensor]) -> torch.Tensor:
-    """Each reference tensor's largest magnitude (1 if all zeros, e.g. dQ and dK
-    with one key per sequence)."""
-    s = torch.stack([t.detach().float().abs().amax() for t in tensors])
-    return torch.where(s > 0, s, torch.ones_like(s))
+def _errors(
+    pairs: List[Tuple[torch.Tensor, torch.Tensor, float, float]],
+) -> torch.Tensor:
+    """For each (got, expected, element tolerance, scale floor): the relative L2
+    error (against the reference's RMS, at least the floor) and every element's
+    error, in units of their limits (<= 1 passes)."""
+    parts = []
+    for got, expected, tol, floor in pairs:
+        got, expected = got.float().flatten(), expected.float().flatten()
+        diff = got - expected
+        n = max(expected.numel(), 1)
+        rms = (expected.norm() / n**0.5).clamp_min(floor)
+        rel = diff.norm() / n**0.5 / rms
+        parts += [(rel / MAX_REL_L2).reshape(1), diff.abs() / tol]
+    return torch.cat(parts)
 
 
-def _joined(tensors: List[torch.Tensor], scales: torch.Tensor) -> torch.Tensor:
-    """Tensors divided by the reference scales, flattened and joined."""
-    return torch.cat([(t.float() / scales[i]).flatten() for i, t in enumerate(tensors)])
+def _value_pairs(got: List[torch.Tensor], expected: List[torch.Tensor]) -> List:
+    """Each output is measured against its own reference scale, but at least
+    SCALE_FLOOR of the call's largest: an output that is zero up to rounding
+    (dQ and dK with one key per sequence, from a bf16 Out) is judged on the
+    call's scale, not its own."""
+    largest = [e.abs().max().item() if e.numel() else 0.0 for e in expected]
+    rms = [(e.norm() / max(e.numel(), 1) ** 0.5).item() for e in expected]
+    top_largest, top_rms = max(largest + [1e-30]), max(rms + [1e-30])
+    return [
+        (
+            g,
+            e,
+            ELEMENT_TOL * max(lg, SCALE_FLOOR * top_largest),
+            SCALE_FLOOR * top_rms,
+        )
+        for g, e, lg in zip(got, expected, largest)
+    ]
 
 
 class _HstuCrossTuner(OpTuner):
@@ -79,7 +128,8 @@ class _HstuCrossTuner(OpTuner):
     key_columns = KEY_COLUMNS
     bucket_column = BUCKET_COLUMN
     backends = BACKENDS
-    atol, rtol = 4e-3, 1.6e-2
+    # run() returns errors in units of their limits.
+    atol, rtol = 1.0, 0.0
 
     def make_inputs(self, shape: Row) -> Dict[str, Any]:
         H, D, DV = int(shape["H"]), int(shape["D"]), int(shape["DV"])
@@ -88,7 +138,9 @@ class _HstuCrossTuner(OpTuner):
         shared_kv = shape["shared_kv"] == "1"
         if shared_kv and D != DV:
             raise ValueError("shared K/V needs D == DV")
-        batch = max(1, min(BATCH, MAX_SCORES // (max_q * max_kv * H)))
+        per_seq = max(max_kv, max_q) * H * max(D, DV)
+        batch = max(1, min(BATCH, MAX_ELEMENTS // per_seq))
+        checked = max(1, min(CHECK_SEQS, batch, MAX_SCORES // (max_q * max_kv * H)))
         lengths_kv = torch.randint(max(1, max_kv // 2), max_kv + 1, (batch,))
         lengths_q = torch.randint(max(1, max_q // 2), max_q + 1, (batch,))
         offsets_kv, offsets_q = _offsets(lengths_kv), _offsets(lengths_q)
@@ -107,8 +159,10 @@ class _HstuCrossTuner(OpTuner):
             "seq_offsets_q": offsets_q.to("cuda"),
             "attn_scale": torch.ones((), device="cuda", dtype=torch.float32),
             "dout": torch.randn(total_q, H, DV, **bf16),
-            # Set by reference().
-            "scales": torch.ones(4, device="cuda"),
+            # The checked prefix: its sequences, query rows and KV rows.
+            "checked": checked,
+            "checked_q": int(offsets_q[checked]),
+            "checked_kv": int(offsets_kv[checked]),
         }
         if not shared_kv:
             inputs["v"] = torch.randn(total_kv, H, DV, **bf16)
@@ -119,19 +173,20 @@ class _HstuCrossTuner(OpTuner):
         return None if inputs["shared_kv"] else inputs["v"]
 
     def _reference(self, inputs: Dict[str, Any]) -> Any:
-        """The reference's output, M and gradients, in fp32."""
+        """The reference's output, M and gradients on the checked prefix, in fp32."""
+        n, nq, nkv = inputs["checked"], inputs["checked_q"], inputs["checked_kv"]
         shared_kv = inputs["shared_kv"]
-        q = inputs["q"].detach().float().requires_grad_(True)
-        k = inputs["k"].detach().float().requires_grad_(True)
-        v = k if shared_kv else inputs["v"].detach().float().requires_grad_(True)
+        q = inputs["q"][:nq].detach().float().requires_grad_(True)
+        k = inputs["k"][:nkv].detach().float().requires_grad_(True)
+        v = k if shared_kv else inputs["v"][:nkv].detach().float().requires_grad_(True)
         out, M = _torch_ref.cross_hstu_attention_ref(
             inputs["max_seq_len"],
             inputs["alpha"],
             q,
             k,
             v,
-            inputs["seq_offsets"],
-            inputs["seq_offsets_q"],
+            inputs["seq_offsets"][: n + 1],
+            inputs["seq_offsets_q"][: n + 1],
             inputs["max_q_len"],
             inputs["attn_scale"],
             1,
@@ -140,15 +195,11 @@ class _HstuCrossTuner(OpTuner):
             causal=inputs["causal"],
         )
         leaves = [q, k] if shared_kv else [q, k, v]
-        grads = list(torch.autograd.grad(out, leaves, inputs["dout"].float()))
+        grads = list(torch.autograd.grad(out, leaves, inputs["dout"][:nq].float()))
         return out.detach(), M.detach(), grads
 
-
-class HstuCrossFwdTuner(_HstuCrossTuner):
-    """The forward alone: output and M."""
-
-    def run(self, inputs: Dict[str, Any]) -> torch.Tensor:
-        out, M = torch.ops.mslk.hstu_cross_fwd(
+    def _forward(self, inputs: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
+        return torch.ops.mslk.hstu_cross_fwd(
             inputs["max_seq_len"],
             inputs["alpha"],
             inputs["q"],
@@ -166,34 +217,39 @@ class HstuCrossFwdTuner(_HstuCrossTuner):
             None,
             inputs["causal"],
         )
-        if torch.cuda.is_current_stream_capturing():
-            return out  # timed: the M bookkeeping below is for the check only
-        finite = inputs["finite"]
-        mismatch = (torch.isfinite(M) != finite).float()
+
+
+class HstuCrossFwdTuner(_HstuCrossTuner):
+    """The forward alone: output and M."""
+
+    @staticmethod
+    def _forward_errors(out, M, expected_out, expected_M) -> torch.Tensor:
+        finite = torch.isfinite(expected_M)
+        mismatch = (torch.isfinite(M) != finite).float() * 2  # any mismatch fails
         return torch.cat(
             [
-                out.float().flatten(),
-                torch.where(finite, M, 0.0).flatten(),
+                _errors(_value_pairs([out], [expected_out])),
+                _errors([(M[finite], expected_M[finite], M_TOL, 1.0)]),
                 mismatch.flatten(),
             ]
         )
 
+    def run(self, inputs: Dict[str, Any]) -> torch.Tensor:
+        out, M = self._forward(inputs)
+        if torch.cuda.is_current_stream_capturing():
+            return out  # timed: the check below runs outside the graph
+        nq = inputs["checked_q"]
+        return self._forward_errors(out[:nq], M[:nq], *inputs["expected"])
+
     def reference(self, shape: Row, inputs: Dict[str, Any]) -> torch.Tensor:
         out, M, _ = self._reference(inputs)
-        finite = torch.isfinite(M)
         # reference() runs before the tuner copies the inputs.
-        inputs["finite"] = finite
-        return torch.cat(
-            [
-                out.flatten(),
-                torch.where(finite, M, 0.0).flatten(),
-                torch.zeros(M.numel(), device=M.device),
-            ]
-        )
+        inputs["expected"] = (out, M)
+        return torch.zeros_like(self._forward_errors(out, M, out, M))
 
 
 class HstuCrossBwdTuner(_HstuCrossTuner):
-    """The backward alone, fed the reference's M and Out: gradients."""
+    """The backward alone, fed MSLK's forward outputs: gradients."""
 
     def run(self, inputs: Dict[str, Any]) -> torch.Tensor:
         M = inputs["M"]
@@ -221,18 +277,21 @@ class HstuCrossBwdTuner(_HstuCrossTuner):
             inputs["Out"],
         )
         if torch.cuda.is_current_stream_capturing():
-            return grads[0]  # timed: the scaling below is for the check only
-        return _joined(list(grads), inputs["scales"])
+            return grads[0]  # timed: the check below runs outside the graph
+        nq, nkv = inputs["checked_q"], inputs["checked_kv"]
+        rows = [nq] + [nkv] * (len(grads) - 1)
+        got = [g[:n] for g, n in zip(grads, rows)]
+        return _errors(_value_pairs(got, inputs["expected"]))
 
     def reference(self, shape: Row, inputs: Dict[str, Any]) -> torch.Tensor:
-        out, M, grads = self._reference(inputs)
+        _, _, grads = self._reference(inputs)
         # reference() runs before the tuner copies the inputs: every backend's
-        # backward gets the same forward outputs.
-        inputs["M"] = M.contiguous()
-        inputs["Out"] = out.to(inputs["q"].dtype)
-        scales = _scales(grads)
-        inputs["scales"][: scales.numel()].copy_(scales)
-        return _joined(grads, inputs["scales"])
+        # backward gets the same forward outputs, for the whole batch.
+        with force_backend(OP, MSLK):
+            out, M = self._forward(inputs)
+        inputs["Out"], inputs["M"] = out, M
+        inputs["expected"] = grads
+        return torch.zeros_like(_errors(_value_pairs(grads, grads)))
 
 
 TUNERS = {"fwd": HstuCrossFwdTuner, "bwd": HstuCrossBwdTuner}
