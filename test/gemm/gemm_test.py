@@ -4170,6 +4170,38 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         out = xq.float() @ wq.float().transpose(-1, -2)
         return out * x_scale[..., None] * w_scale[..., None, :]
 
+    def _run_routed(
+        self,
+        op: str,
+        backend: str,
+        args: tuple[object, ...],
+        expected: Optional[str],
+        shapes: str,
+    ) -> object:
+        """Runs ``op`` on ``args`` on ``backend``, or as its routing chooses
+        for "default", in which case the routing must choose ``expected``
+        (an aiter backend, or None to not check), as listed in ``shapes``."""
+        with (
+            force_backend(op, backend)
+            if backend != "default"
+            else contextlib.nullcontext()
+        ):
+            result = getattr(torch.ops.mslk, op)(*args)
+        # The tables cover gfx950 only; elsewhere MSLK's kernel serves every shape.
+        if (
+            backend == "default"
+            and expected
+            and gfx_arch_in(("gfx950",))
+            and is_aiter_available()
+        ):
+            self.assertEqual(
+                FP8_ROWWISE_ROUTINGS[op].backend_for(*args),
+                expected,
+                "the tuning table no longer routes this shape to that aiter "
+                f"backend; replace it in {shapes} with one it does",
+            )
+        return result
+
     @parameterized.expand(
         [
             (M, N, K, op, dtype, backend)
@@ -4199,29 +4231,16 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         self, M: int, N: int, K: int, op: str, dtype: torch.dtype, backend: str
     ) -> None:
         xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
-        with (
-            force_backend(op, backend)
-            if backend != "default"
-            else contextlib.nullcontext()
-        ):
-            out = getattr(torch.ops.mslk, op)(xq, wq, x_scale, w_scale)
+        out = self._run_routed(
+            op,
+            backend,
+            (xq, wq, x_scale, w_scale),
+            _FP8_ROWWISE_AITER_SHAPES.get((M, N, K)),
+            "_FP8_ROWWISE_AITER_SHAPES",
+        )
         self.assertEqual(out.dtype, dtype)
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
-        expected = _FP8_ROWWISE_AITER_SHAPES.get((M, N, K))
-        # The table covers gfx950 only; elsewhere MSLK's kernel serves every shape.
-        if (
-            backend == "default"
-            and expected
-            and gfx_arch_in(("gfx950",))
-            and is_aiter_available()
-        ):
-            self.assertEqual(
-                FP8_ROWWISE_ROUTINGS[op].backend_for(xq, wq, x_scale, w_scale),
-                expected,
-                "the tuning table no longer routes this shape to that aiter "
-                "backend; replace it in _FP8_ROWWISE_AITER_SHAPES with one it does",
-            )
 
     @parameterized.expand(
         [
@@ -4234,27 +4253,15 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         op = "f8f8bf16_rowwise_out"
         xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
         out = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device=self.device)
-        with (
-            force_backend(op, backend)
-            if backend != "default"
-            else contextlib.nullcontext()
-        ):
-            torch.ops.mslk.f8f8bf16_rowwise_out(xq, wq, x_scale, w_scale, out)
+        self._run_routed(
+            op,
+            backend,
+            (xq, wq, x_scale, w_scale, out),
+            _FP8_ROWWISE_OUT_AITER_SHAPES.get((M, N, K)),
+            "_FP8_ROWWISE_OUT_AITER_SHAPES",
+        )
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
-        expected = _FP8_ROWWISE_OUT_AITER_SHAPES.get((M, N, K))
-        if (
-            backend == "default"
-            and expected
-            and gfx_arch_in(("gfx950",))
-            and is_aiter_available()
-        ):
-            self.assertEqual(
-                FP8_ROWWISE_ROUTINGS[op].backend_for(xq, wq, x_scale, w_scale, out),
-                expected,
-                "the tuning table no longer routes this shape to that aiter "
-                "backend; replace it in _FP8_ROWWISE_OUT_AITER_SHAPES with one it does",
-            )
 
     def test_out_flattened(self) -> None:
         # As CK, the output's leading dims only have to flatten to XQ's rows.
