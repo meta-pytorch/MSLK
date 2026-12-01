@@ -25,9 +25,6 @@ from mslk.flydsl.common import (
 )
 from mslk.gemm.dispatch.f4f4bf16 import OP as F4F4BF16_OP, ROUTING as F4F4BF16_ROUTING
 from mslk.gemm.dispatch.fp8_rowwise import ROUTINGS as FP8_ROWWISE_ROUTINGS
-from mslk.gemm.dispatch.fp8_rowwise_batched import (
-    ROUTING as FP8_ROWWISE_BATCHED_ROUTING,
-)
 from mslk.quantize.triton.fp4_quantize import (
     _to_blocked,
     calculate_group_max,
@@ -4323,7 +4320,7 @@ class FlyDSLRowwiseTest(unittest.TestCase):
             and is_aiter_available()
         ):
             self.assertEqual(
-                FP8_ROWWISE_BATCHED_ROUTING.backend_for(xq, wq, x_scale, w_scale),
+                FP8_ROWWISE_ROUTINGS[op].backend_for(xq, wq, x_scale, w_scale),
                 expected,
                 "the tuning table no longer routes this shape to that aiter "
                 "backend; replace it in _FP8_ROWWISE_BATCHED_AITER_SHAPES with one "

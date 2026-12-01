@@ -20,7 +20,7 @@ import mslk.gemm  # noqa: F401
 import torch
 from mslk.aiter.common import is_aiter_available
 from mslk.aiter.routing import device_key, OpRouting
-from mslk.gemm.dispatch import f4f4bf16, fp8_rowwise, fp8_rowwise_batched
+from mslk.gemm.dispatch import f4f4bf16, fp8_rowwise
 from mslk.quantize.triton.fp4_quantize import triton_quantize_mx4_unpack
 from mslk.quantize.triton.fp8_quantize import quantize_fp8_row
 from mslk.testing.device import skipUnlessRocm
@@ -83,15 +83,12 @@ CASES: List[Tuple[str, OpRouting, Callable[..., Any], Callable[..., Args]]] = [
             fp8_rowwise.ROUTINGS[op],
             # Looked up on call: f8f8f16_rowwise is only defined on ROCm.
             lambda *a, _op=op, **kw: getattr(torch.ops.mslk, _op)(*a, **kw),
-            _fp8_rowwise_out_args if op == fp8_rowwise.OUT_OP else _fp8_rowwise_args,
+            {
+                fp8_rowwise.OUT_OP: _fp8_rowwise_out_args,
+                fp8_rowwise.BATCHED_OP: _fp8_rowwise_batched_args,
+            }.get(op, _fp8_rowwise_args),
         )
         for op in fp8_rowwise.ROUTINGS
-    ),
-    (
-        fp8_rowwise_batched.OP,
-        fp8_rowwise_batched.ROUTING,
-        lambda *a, **kw: torch.ops.mslk.f8f8bf16_rowwise_batched(*a, **kw),
-        _fp8_rowwise_batched_args,
     ),
 ]
 

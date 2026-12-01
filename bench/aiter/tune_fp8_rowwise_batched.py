@@ -32,7 +32,7 @@ import mslk.gemm  # noqa: F401  (registers the ops)
 import torch
 from mslk.aiter import tuning
 from mslk.aiter.tuning import OpTuner, Row
-from mslk.gemm.dispatch.fp8_rowwise_batched import BACKENDS, OP
+from mslk.gemm.dispatch.fp8_rowwise import BATCHED_BACKENDS, BATCHED_OP
 from mslk.quantize.triton.fp8_quantize import quantize_fp8_row
 
 REPO = Path(__file__).resolve().parents[2]
@@ -42,10 +42,10 @@ os.environ.setdefault("MSLK_AUTOTUNE_ENABLE", "1")
 
 
 class FP8RowwiseBatchedTuner(OpTuner):
-    op = OP
+    op = BATCHED_OP
     key_columns = ("B", "N", "K")
     bucket_column = "M_max"
-    backends = BACKENDS
+    backends = BATCHED_BACKENDS
     atol = 5e-2
     rtol = 1e-2
     outputs = ("out",)

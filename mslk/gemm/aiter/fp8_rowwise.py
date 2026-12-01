@@ -29,7 +29,7 @@ exposes it twice, with different kernels behind each:
   operands only, so it is not a backend.
 
 Which calls these backends serve is decided in
-``mslk/gemm/dispatch/fp8_rowwise.py`` and ``fp8_rowwise_batched.py``.
+``mslk/gemm/dispatch/fp8_rowwise.py``.
 """
 
 import math
