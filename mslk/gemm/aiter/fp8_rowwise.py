@@ -111,8 +111,7 @@ def gemm_triton_batched(
         WQ,
         x_scale.reshape(b, m, 1),
         w_scale.reshape(b, 1, n),
-        None,
-        torch.bfloat16,
-        None,
-        output,
+        bias=None,
+        dtype=torch.bfloat16,
+        YQ=output,
     )
