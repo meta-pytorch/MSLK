@@ -4301,31 +4301,16 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         buf = torch.full(
             (B, M, N), float("nan"), dtype=torch.bfloat16, device=self.device
         )
-        with (
-            force_backend(op, backend)
-            if backend != "default"
-            else contextlib.nullcontext()
-        ):
-            out = torch.ops.mslk.f8f8bf16_rowwise_batched(xq, wq, x_scale, w_scale)
-            torch.ops.mslk.f8f8bf16_rowwise_batched(
-                xq, wq, x_scale, w_scale, output=buf
-            )
+        expected = _FP8_ROWWISE_BATCHED_AITER_SHAPES.get((B, M, N, K))
+        shapes = "_FP8_ROWWISE_BATCHED_AITER_SHAPES"
+        out = self._run_routed(
+            op, backend, (xq, wq, x_scale, w_scale), expected, shapes
+        )
+        self._run_routed(
+            op, backend, (xq, wq, x_scale, w_scale, None, True, buf), expected, shapes
+        )
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
         torch.testing.assert_close(buf.float(), ref, atol=1e-3, rtol=1e-2)
-        expected = _FP8_ROWWISE_BATCHED_AITER_SHAPES.get((B, M, N, K))
-        if (
-            backend == "default"
-            and expected
-            and gfx_arch_in(("gfx950",))
-            and is_aiter_available()
-        ):
-            self.assertEqual(
-                FP8_ROWWISE_ROUTINGS[op].backend_for(xq, wq, x_scale, w_scale),
-                expected,
-                "the tuning table no longer routes this shape to that aiter "
-                "backend; replace it in _FP8_ROWWISE_BATCHED_AITER_SHAPES with one "
-                "it does",
-            )
 
     @parameterized.expand(
         [
