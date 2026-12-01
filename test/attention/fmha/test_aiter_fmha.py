@@ -85,6 +85,20 @@ class TestAiterFmhaNotSupported:
             "AITER should not be in auto-dispatch with an empty tuning table"
         )
 
+    def test_fw_dispatch_force_backend(self):
+        """force_backend routes through AITER even with an empty table."""
+        from mslk.aiter.routing import force_backend
+
+        q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
+        with force_backend("fmha", "aiter"):
+            from mslk.attention.fmha.dispatch import _dispatch_fw_priority_list
+
+            inp = fmha.Inputs(query=q, key=q, value=q)
+            priority = _dispatch_fw_priority_list(inp, needs_gradient=False)
+            assert aiter_fmha.FwOp in priority, (
+                "AITER should be in priority list when force_backend is set"
+            )
+
     def test_bw_rejects_dropout(self):
         q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
         inp = fmha.Inputs(query=q, key=q, value=q, p=0.1)
