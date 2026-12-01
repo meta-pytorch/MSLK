@@ -3336,7 +3336,7 @@ class MXFP4BlockSize16Tests(unittest.TestCase):
         )
 
 
-@skipUnlessGfxArch("gfx950")
+@skipUnlessGfxArch("gfx950", "gfx1250")
 @skipUnlessCudaCapability(10)
 class MX8MX4Tests(unittest.TestCase):
     """Tests for the mixed MX8 x MX4 GEMM kernel (mx8mx4bf16)."""
