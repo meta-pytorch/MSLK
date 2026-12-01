@@ -48,7 +48,13 @@ def gemm_ck(
     m = math.prod(XQ.shape[:-1])
     n, k = WQ.shape
     out = gemm_a8w8(
-        XQ.view(m, k), WQ, x_scale.reshape(m, 1), w_scale.reshape(1, n), None, dtype, 0
+        XQ.view(m, k),
+        WQ,
+        x_scale.reshape(m, 1),
+        w_scale.reshape(1, n),
+        bias=None,
+        dtype=dtype,
+        splitK=0,
     )
     return out.view(*XQ.shape[:-1], n)
 
@@ -73,8 +79,8 @@ def gemm_triton(
         WQ,
         x_scale.reshape(m, 1),
         w_scale.reshape(1, n),
-        None,
-        dtype,
-        output.view(m, n),
+        bias=None,
+        dtype=dtype,
+        y=output.view(m, n),
     )
     return output
