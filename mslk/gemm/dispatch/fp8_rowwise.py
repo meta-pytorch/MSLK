@@ -28,8 +28,10 @@ too. The tables are written by ``bench/aiter/tune_fp8_rowwise.py``,
 ``tune_fp8_rowwise_out.py`` and ``tune_fp8_rowwise_batched.py``.
 
 The tables hold rows only for gfx950 with 256 CUs (a whole MI350X or MI355X),
-and only for the N and K they list. Calls on any other GPU, partition or (N, K)
-go to MSLK's kernel; serving them from aiter takes tuning on that GPU.
+and only for the N and K they list; the batched table also only for the batch
+counts it lists, as B, unlike M, is not bucketed. Calls on any other GPU,
+partition, (N, K) or B go to MSLK's kernel; serving them from aiter takes
+tuning on that GPU.
 
 Each op has its own routing under its own name, which
 :func:`~mslk.aiter.routing.force_backend` and ``MSLK_DISABLE_AITER_OPS`` take.
