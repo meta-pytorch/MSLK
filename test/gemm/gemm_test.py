@@ -3654,7 +3654,7 @@ class MX6MX6Tests(unittest.TestCase):
         torch.testing.assert_close(out_splitk, out_dense, rtol=1.6e-2, atol=1e-2)
 
 
-@skipUnlessGfxArch("gfx942", "gfx950")
+@skipUnlessGfxArch("gfx942", "gfx950", "gfx1250")
 @skipUnlessCudaCapability(8)
 class RocmInt8GemmTests(unittest.TestCase):
     """Correctness tests for the Triton INT8 GEMM kernel.
