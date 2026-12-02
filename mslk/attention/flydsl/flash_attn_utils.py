@@ -21,6 +21,7 @@ about the emitted IR/ISA -- it only removes the duplication.
 import math as host_math
 import os
 from dataclasses import dataclass
+from typing import Optional
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -2103,6 +2104,11 @@ class DualwaveSwpTraits:
     NEG_INF_F32_BITS: int
     LGKMCNT_0_ONLY: int
     RETURN_LSE: bool
+    # Softmax scale; None is 1/sqrt(HEAD_DIM).
+    SM_SCALE: Optional[float] = None
+    # Varlen only: store the LSE base 2, packed per query token ([T_q, H]),
+    # instead of natural-log [B, H, seq_len].
+    LSE_PACKED_LOG2: bool = False
 
     @property
     def cache_tag(self):
@@ -2111,6 +2117,8 @@ class DualwaveSwpTraits:
             # emitted code, so it must key the compiled-kernel cache.
             ASYNC_LDS,
             self.RETURN_LSE,
+            self.SM_SCALE,
+            self.LSE_PACKED_LOG2,
             self.NUM_HEADS_Q,
             self.NUM_HEADS_KV,
             self.HEAD_DIM,
@@ -2151,8 +2159,11 @@ def _make_dualwave_swp_traits(
     kv_cache_layout="linear",
     kv_vectorized=None,
     return_lse=False,
+    sm_scale=None,
+    lse_packed_log2=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits."""
+    assert not lse_packed_log2 or varlen
     # Tile shape and wave geometry follow the gfx950 dual-wave 8-wave CTA.
     block_m = 256
     block_n = 64
@@ -2301,6 +2312,8 @@ def _make_dualwave_swp_traits(
         NEG_INF_F32_BITS=0xFF800000,
         LGKMCNT_0_ONLY=0xC07F,
         RETURN_LSE=bool(return_lse),
+        SM_SCALE=None if sm_scale is None else float(sm_scale),
+        LSE_PACKED_LOG2=bool(lse_packed_log2),
     )
 
 
@@ -4890,15 +4903,18 @@ class DualwaveKernelContext:
         self.c_neg_floor = fx.Float32(-3.0e38)
         self.c_zero_f = fx.Float32(0.0)
         self.c_zero_v16f32 = Vec.filled(16, 0.0, fx.Float32)
-        head_dim_f32 = fx.Float32(fx.Int32(head_dim_runtime))
-        c_log2e_f = fx.Float32(_LOG2E)
-        self.c_sm_scale_log2e = fx.Float32(
-            arith.mulf(
-                as_mlir_value(fmath.rsqrt(head_dim_f32, fastmath=self.fm_fast)),
-                as_mlir_value(c_log2e_f),
-                fastmath=self.fm_fast,
+        if const_expr(getattr(traits, "SM_SCALE", None) is not None):
+            self.c_sm_scale_log2e = fx.Float32(float(traits.SM_SCALE) * _LOG2E)
+        else:
+            head_dim_f32 = fx.Float32(fx.Int32(head_dim_runtime))
+            c_log2e_f = fx.Float32(_LOG2E)
+            self.c_sm_scale_log2e = fx.Float32(
+                arith.mulf(
+                    as_mlir_value(fmath.rsqrt(head_dim_f32, fastmath=self.fm_fast)),
+                    as_mlir_value(c_log2e_f),
+                    fastmath=self.fm_fast,
+                )
             )
-        )
 
     def init_runtime_indices(
         self, seq_len=None, seq_len_kv=None, stride_q_n=None, stride_kv_n=None
@@ -5220,6 +5236,11 @@ class DualwaveKernelContext:
             if const_expr(traits.CAUSAL and traits.CROSS_SEQLEN):
                 return (self.q_start < self.seqlen_q_v) & (
                     self.causal_end_raw_i32 > fx.Int32(0)
+                )
+            if const_expr(traits.CROSS_SEQLEN):
+                # A sequence with no keys: zero_o_block_if_needed stores it.
+                return (self.q_start < self.seqlen_q_v) & (
+                    self.seqlen_kv_i32 > fx.Int32(0)
                 )
             return self.q_start < self.seqlen_q_v
         if const_expr(traits.CAUSAL and traits.CROSS_SEQLEN):
@@ -6043,22 +6064,40 @@ class DualwaveStoreHelper(DualwaveKernelContext):
         ``m_row`` is already ``sm_scale * log2(e)``-scaled (DualwaveSoftmaxHelper
         scales the row max), so ``m_row * ln2 + ln(l_row)`` is the natural-log LSE.
         """
-        ln2 = 1.0 / _LOG2E
-        lse_val = _fadd(
-            _fmul(m_row, fx.Float32(ln2), self.fm_fast),
-            fmath.log(l_row, fastmath=self.fm_fast),
-            self.fm_fast,
-        )
+        if const_expr(self.traits.LSE_PACKED_LOG2):
+            lse_val = _fadd(
+                m_row, fmath.log2(l_row, fastmath=self.fm_fast), self.fm_fast
+            )
+        else:
+            ln2 = 1.0 / _LOG2E
+            lse_val = _fadd(
+                _fmul(m_row, fx.Float32(ln2), self.fm_fast),
+                fmath.log(l_row, fastmath=self.fm_fast),
+                self.fm_fast,
+            )
         # Fully-masked row (l=0): fast-math log is poison, store -inf.
         lse_val = (fx.Float32(l_row) > self.c_zero_f).select(lse_val, self.c_neg_inf)
         self.store_lse(lse_val, q_row)
 
     def store_lse(self, lse_val, q_row):
-        """Single-writer-per-row fp32 LSE store into ``[B, H, seq_len]``."""
-        lse_rsrc, oob = _make_lse_rsrc(
-            self.LSE, self.batch_idx, self.traits.NUM_HEADS_Q, self.seq_len_v
-        )
-        local_idx = self.q_head_idx * self.seq_len_v + q_row
+        """Single-writer-per-row fp32 LSE store into ``[B, H, seq_len]``, or
+        ``[T_q, H]`` (LSE_PACKED_LOG2)."""
+        if const_expr(self.traits.LSE_PACKED_LOG2):
+            nh = self.traits.NUM_HEADS_Q
+            row_bytes = fx.Index(nh * 4)
+            lse_rsrc = buffer_ops.create_buffer_resource(
+                self.LSE,
+                max_size=False,
+                num_records_bytes=as_mlir_value(self.seqlen_q_v * row_bytes),
+                base_byte_offset=as_mlir_value(self.q_tok_base * row_bytes),
+            )
+            oob = self.seqlen_q_v * fx.Index(nh)
+            local_idx = q_row * fx.Index(nh) + self.q_head_idx
+        else:
+            lse_rsrc, oob = _make_lse_rsrc(
+                self.LSE, self.batch_idx, self.traits.NUM_HEADS_Q, self.seq_len_v
+            )
+            local_idx = self.q_head_idx * self.seq_len_v + q_row
         row_idx = (q_row < self.seqlen_q_v).select(local_idx, oob)
         store_idx = fx.Index((self.lane < fx.Index(32)).select(row_idx, oob))
         _ws_store_f32(lse_val, store_idx, lse_rsrc)
