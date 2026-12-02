@@ -1305,6 +1305,30 @@ def _store_splitk_ml_row(
     _ws_store_f32(l_row, local_ml_idx, lrow_rsrc, cache_modifier)
 
 
+_NUM_XCDS = 8
+
+
+def _xcd_remap_3d():
+    """(x, y, z) block indices after giving each of the XCDs (which take
+    workgroups round-robin in dispatch order) a contiguous range of the
+    x-fastest linear order."""
+    nx = fx.Index(gpu.grid_dim.x)
+    ny = fx.Index(gpu.grid_dim.y)
+    total = nx * ny * fx.Index(gpu.grid_dim.z)
+    pid = fx.Index(gpu.block_idx.x) + nx * (
+        fx.Index(gpu.block_idx.y) + ny * fx.Index(gpu.block_idx.z)
+    )
+    n_xcd = fx.Index(_NUM_XCDS)
+    per_xcd = (total + n_xcd - fx.Index(1)) // n_xcd
+    tall = total % n_xcd
+    tall = (tall == fx.Index(0)).select(n_xcd, tall)
+    xcd = pid % n_xcd
+    local = pid // n_xcd
+    short_base = tall * per_xcd + (xcd - tall) * (per_xcd - fx.Index(1))
+    logical = (xcd < tall).select(xcd * per_xcd, short_base) + local
+    return logical % nx, (logical // nx) % ny, logical // (nx * ny)
+
+
 def _init_dualwave_thread_mapping(ctx):
     """Set block/wave/lane/head indices on a dualwave-style context.
 
@@ -1312,7 +1336,13 @@ def _init_dualwave_thread_mapping(ctx):
     traits = ctx.traits
     ctx.h_idx = fx.Index(gpu.block_idx.x)
     ctx.q_block_idx = fx.Index(gpu.block_idx.y)
-    if const_expr(traits.SPLITK):
+    if const_expr(getattr(traits, "XCD_REMAP", False) and not traits.SPLITK):
+        h_idx, q_block_idx, batch_idx = _xcd_remap_3d()
+        ctx.h_idx = h_idx
+        ctx.q_block_idx = q_block_idx
+        ctx.batch_idx = batch_idx
+        ctx.split_idx = None
+    elif const_expr(traits.SPLITK):
         ctx.bz_idx = fx.Index(gpu.block_idx.z)
         ctx.batch_idx = ctx.bz_idx // traits.NUM_KV_SPLITS
         ctx.split_idx = ctx.bz_idx % traits.NUM_KV_SPLITS
@@ -2109,6 +2139,10 @@ class DualwaveSwpTraits:
     # Varlen only: store the LSE base 2, packed per query token ([T_q, H]),
     # instead of natural-log [B, H, seq_len].
     LSE_PACKED_LOG2: bool = False
+    # Remap workgroups so each XCD (L2) gets a contiguous range of
+    # (head, q block, batch) tiles: a sequence's q blocks then share its K/V
+    # in one L2 instead of fetching it once per XCD.
+    XCD_REMAP: bool = False
 
     @property
     def cache_tag(self):
@@ -2119,6 +2153,7 @@ class DualwaveSwpTraits:
             self.RETURN_LSE,
             self.SM_SCALE,
             self.LSE_PACKED_LOG2,
+            self.XCD_REMAP,
             self.NUM_HEADS_Q,
             self.NUM_HEADS_KV,
             self.HEAD_DIM,
@@ -2161,6 +2196,7 @@ def _make_dualwave_swp_traits(
     return_lse=False,
     sm_scale=None,
     lse_packed_log2=False,
+    xcd_remap=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits."""
     assert not lse_packed_log2 or varlen
@@ -2314,6 +2350,7 @@ def _make_dualwave_swp_traits(
         RETURN_LSE=bool(return_lse),
         SM_SCALE=None if sm_scale is None else float(sm_scale),
         LSE_PACKED_LOG2=bool(lse_packed_log2),
+        XCD_REMAP=bool(xcd_remap),
     )
 
 
