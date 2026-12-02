@@ -41,6 +41,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import torch
 from mslk.aiter.common import is_aiter_enabled
 from mslk.aiter.routing import MSLK, OpRouting
+from mslk.utils.device import is_gfx950
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -107,7 +108,8 @@ def _operands_valid(
         bias is None
         and use_fast_accum
         and XQ.dtype == WQ.dtype
-        and XQ.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        # The FP8 format the kernel reads on this arch.
+        and XQ.dtype == (torch.float8_e4m3fn if is_gfx950() else torch.float8_e4m3fnuz)
         and x_scale.dtype == w_scale.dtype == torch.float32
         and WQ.dim() == 2
         and XQ.dim() >= 1
