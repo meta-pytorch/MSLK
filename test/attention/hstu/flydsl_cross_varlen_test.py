@@ -129,10 +129,10 @@ class FlydslCrossVarlenTest(unittest.TestCase):
     # (the dedicated forward turned off); FlydslCrossFwdTest runs every test
     # again on the dedicated one.
     FORWARD: Any = cross_varlen
-    FORWARD_ENV: str = "0"
+    FORWARD_ENV: Dict[str, str] = {"MSLK_HSTU_CROSS_FWD": "0"}
 
     def setUp(self) -> None:
-        env = mock.patch.dict(os.environ, {"MSLK_HSTU_CROSS_FWD": self.FORWARD_ENV})
+        env = mock.patch.dict(os.environ, self.FORWARD_ENV)
         env.start()
         self.addCleanup(env.stop)
 
@@ -347,11 +347,12 @@ class FlydslCrossVarlenTest(unittest.TestCase):
 
 
 class FlydslCrossFwdTest(FlydslCrossVarlenTest):
-    """Every test above, with the forward on the dedicated FlyDSL kernel
-    (``cross_fwd``), plus the cases only it has."""
+    """Every test above, with the forward on ``cross_fwd`` (MSLK's dual-wave
+    kernel for bf16 at head dims 64/128, its own kernel otherwise), plus the
+    cases only it has."""
 
     FORWARD = cross_fwd
-    FORWARD_ENV = "1"
+    FORWARD_ENV = {"MSLK_HSTU_CROSS_FWD": "1"}
 
     def test_fp16(self) -> None:
         for causal in (False, True):
@@ -376,7 +377,11 @@ class FlydslCrossFwdTest(FlydslCrossVarlenTest):
         )
         errors = {}
         for lazy in ("1", "0"):
-            with mock.patch.dict(os.environ, {"MSLK_HSTU_CROSS_FWD_LAZY": lazy}):
+            env = {
+                "MSLK_HSTU_CROSS_FWD_LAZY": lazy,
+                "MSLK_HSTU_CROSS_FWD_DUALWAVE": "0",
+            }
+            with mock.patch.dict(os.environ, env):
                 out, M = cross_fwd.cross_fwd(q, **args)
             torch.testing.assert_close(M, ref_M.detach(), atol=1e-2, rtol=1e-3)
             errors[lazy] = (out.float() - ref_out.detach()).norm().item()
@@ -401,11 +406,18 @@ class FlydslCrossFwdTest(FlydslCrossVarlenTest):
         base = _inputs([200, 70, 129], [1000, 300, 520], heads=4, G=2, head_dim=128)
         args = _call_args(base)
         q = args.pop("q")
-        with mock.patch.dict(os.environ, {"MSLK_HSTU_CROSS_FWD_LAZY": "0"}):
+        env = {"MSLK_HSTU_CROSS_FWD_LAZY": "0", "MSLK_HSTU_CROSS_FWD_DUALWAVE": "0"}
+        with mock.patch.dict(os.environ, env):
             out, M = cross_fwd.cross_fwd(q, **args)
         ref_out, ref_M = cross_varlen.cross_fwd(q, **args)
         torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
         torch.testing.assert_close(M, ref_M, atol=1e-4, rtol=0)
+
+
+class FlydslCrossFwdTiledTest(FlydslCrossFwdTest):
+    """Every test above on ``cross_fwd``'s own kernel only (dual-wave off)."""
+
+    FORWARD_ENV = {"MSLK_HSTU_CROSS_FWD": "1", "MSLK_HSTU_CROSS_FWD_DUALWAVE": "0"}
 
 
 @unittest.skipUnless(_flydsl_gpu(), "requires ROCm, gfx950 and FlyDSL")
