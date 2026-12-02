@@ -16,6 +16,7 @@ host, so it can be captured in a CUDA graph after a warm-up call per shape.
 Importing this module imports no FlyDSL.
 """
 
+import functools
 import os
 from typing import Any, Optional, Tuple
 
@@ -51,6 +52,51 @@ def _config(head_dim: int, max_q_len: int) -> Tuple[int, int, int]:
     return 128, 4, 2
 
 
+def _use_dualwave(q: torch.Tensor, d_qk: int, d_v: int) -> bool:
+    """MSLK's gfx950 dual-wave kernel (two wave groups alternating softmax and
+    MFMA) takes bf16 with equal Q/K and V head dims of 64 or 128. fp16 stays
+    off it: its softmax can overflow fp16 at large scores."""
+    if os.environ.get("MSLK_HSTU_CROSS_FWD_DUALWAVE", "1") == "0":
+        return False
+    return q.dtype == torch.bfloat16 and d_qk == d_v and d_qk in (64, 128)
+
+
+def _dualwave_fwd(q, k, value, cu_q, cu_kv, max_q_len, max_seq_len, alpha, causal):
+    total_q, num_heads, head_dim = q.shape
+    run = _dualwave_launcher(
+        num_heads, k.shape[1], head_dim, bool(causal), float(alpha)
+    )
+    batch = cu_q.shape[0] - 1
+    out = torch.empty_like(q)
+    M = torch.empty((total_q, num_heads), dtype=torch.float32, device=q.device)
+    run(
+        q, k, value, out, batch, max_q_len,
+        cu_seqlens_q=cu_q, cu_seqlens_kv=cu_kv, seq_len_kv=max_seq_len, lse=M,
+        stream=torch.cuda.current_stream(q.device),
+    )  # fmt: skip
+    return out, M
+
+
+@functools.lru_cache(maxsize=64)
+def _dualwave_launcher(num_heads, num_kv_heads, head_dim, causal, sm_scale):
+    from mslk.attention.flydsl.flash_attn_gfx950 import (
+        build_flash_attn_dualwave_swp_module,
+    )
+
+    return build_flash_attn_dualwave_swp_module(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        causal=causal,
+        dtype_str="bf16",
+        num_kv_heads=num_kv_heads,
+        varlen=True,
+        cross_seqlen=True,
+        return_lse=True,
+        sm_scale=sm_scale,
+        lse_packed_log2=True,
+    )
+
+
 def cross_fwd(
     q: torch.Tensor,
     *,
@@ -72,6 +118,12 @@ def cross_fwd(
     value = k if (shared_kv or v is None) else v
     total_q, num_heads, d_qk = q.shape
     d_v = value.shape[2]
+    if _use_dualwave(q, d_qk, d_v):
+        return _dualwave_fwd(
+            q.contiguous(), k.contiguous(), value.contiguous(),
+            cross_varlen._int32(seq_offsets_q), cross_varlen._int32(seq_offsets),
+            int(max_q_len), int(max_seq_len), alpha, causal,
+        )  # fmt: skip
     head_dim = next(d for d in _COMPUTE_DIMS if d >= max(d_qk, d_v))
     block_m, waves, wpe = _config(head_dim, int(max_q_len))
     dtype_str = "bf16" if q.dtype == torch.bfloat16 else "f16"
