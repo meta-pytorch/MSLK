@@ -20,6 +20,37 @@ def _bmhk_to_bhld(t: torch.Tensor) -> torch.Tensor:
     return t.transpose(1, 2)
 
 
+def _fold_heads(*tensors: torch.Tensor) -> bool:
+    """Whether to run [B, H, L, E] tensors as [B*H, L, 1, E] rather than [B, L, H, E].
+
+    The kernels read a [B, L, H, E] view in place only if its heads are adjacent
+    (stride(1) == E in [B, H, L, E] terms) and copy it otherwise, while folding
+    heads into the batch is free for [B, H, L, E] storage. Pick the layout that
+    copies fewer elements.
+    """
+    H = tensors[0].shape[1]
+    if H == 1 or any(t.shape[1] != H for t in tensors):
+        return False
+
+    def foldable(t: torch.Tensor) -> bool:
+        return t.stride(0) == H * t.stride(1) and t.stride(2) == t.shape[-1]
+
+    def heads_adjacent(t: torch.Tensor) -> bool:
+        return t.stride(1) == t.shape[-1]
+
+    fold_copies = sum(t.numel() for t in tensors if not foldable(t))
+    bmhk_copies = sum(t.numel() for t in tensors if not heads_adjacent(t))
+    return fold_copies < bmhk_copies
+
+
+def _bhld_to_folded(t: torch.Tensor) -> torch.Tensor:
+    return t.reshape(t.shape[0] * t.shape[1], t.shape[2], 1, t.shape[3])
+
+
+def _folded_to_bhld(t: torch.Tensor, B: int, H: int) -> torch.Tensor:
+    return t.reshape(B, H, t.shape[1], t.shape[3])
+
+
 def _check_dropout(dropout_p: float) -> None:
     if dropout_p != 0.0:
         raise NotImplementedError("MSLK SDPA does not support dropout")
@@ -106,14 +137,20 @@ def _fmha_forward(
     is_causal: bool,
     scale: float | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    B, H = query.shape[:2]
+    fold = _fold_heads(query, key, value)
+    to_k = _bhld_to_folded if fold else _bhld_to_bmhk
     out, lse = fmha.memory_efficient_attention_forward_requires_grad(
-        _bhld_to_bmhk(query),
-        _bhld_to_bmhk(key),
-        _bhld_to_bmhk(value),
+        to_k(query),
+        to_k(key),
+        to_k(value),
         attn_bias=LowerTriangularMask() if is_causal else None,
         scale=scale,
     )
-    return _bmhk_to_bhld(out), lse[..., : query.shape[-2]]
+    if not fold:
+        return _bmhk_to_bhld(out), lse[..., : query.shape[-2]]
+    lse = lse.reshape(B, H, lse.shape[-1])
+    return _folded_to_bhld(out, B, H), lse[..., : query.shape[-2]]
 
 
 def _fmha_backward(
@@ -126,16 +163,26 @@ def _fmha_backward(
     is_causal: bool,
     scale: float | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, H = query.shape[:2]
+    fold = _fold_heads(query, key, value, out, grad_out)
+    if fold:
+        to_k = _bhld_to_folded
+        lse = logsumexp.reshape(B * H, 1, logsumexp.shape[-1])
+    else:
+        to_k = _bhld_to_bmhk
+        lse = logsumexp
     dq, dk, dv = fmha.memory_efficient_attention_backward(
-        _bhld_to_bmhk(grad_out),
-        _bhld_to_bmhk(out),
-        logsumexp,
-        _bhld_to_bmhk(query),
-        _bhld_to_bmhk(key),
-        _bhld_to_bmhk(value),
+        to_k(grad_out),
+        to_k(out),
+        lse,
+        to_k(query),
+        to_k(key),
+        to_k(value),
         attn_bias=LowerTriangularMask() if is_causal else None,
         scale=scale,
     )
+    if fold:
+        return tuple(_folded_to_bhld(g, B, H) for g in (dq, dk, dv))
     return _bmhk_to_bhld(dq), _bmhk_to_bhld(dk), _bmhk_to_bhld(dv)
 
 
