@@ -95,6 +95,7 @@ def cross_fwd(
         waves,
         wpe,
         lazy,
+        shared,
     )
     q = q.contiguous()
     k = k.contiguous()

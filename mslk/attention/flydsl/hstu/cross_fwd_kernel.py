@@ -69,6 +69,7 @@ def build_cross_fwd(
     num_waves: int = 4,
     waves_per_eu: int = 2,
     lazy_rescale: bool = False,
+    shared_kv: bool = False,
 ):
     """Launcher ``fn(q, k, v, out, M, cu_q, cu_kv, batch, max_q, max_kv, stream)``.
 
@@ -79,7 +80,10 @@ def build_cross_fwd(
     ``lazy_rescale`` (non-causal only) keeps each row's softmax reference
     max until a row max in the wave exceeds it by more than
     ``LAZY_RESCALE_THRESHOLD`` in log2 units, so most tiles skip the output
-    rescale; probabilities then reach at most ``2**threshold``."""
+    rescale; probabilities then reach at most ``2**threshold``.
+
+    ``shared_kv`` (``v`` is ``k``): on the DMA path the PV product reads V
+    from the K tile already in LDS, so K/V is loaded once."""
     assert not (lazy_rescale and causal)
     gpu_arch = get_rocm_arch()
     fwg = 64 * num_waves
@@ -111,7 +115,19 @@ def build_cross_fwd(
     )
     use_dma_dbuf = traits.ENABLE_DMA
     assert not traits.PAGED and not traits.SPLITK and not traits.ENABLE_PREFETCH_3BUF
-    cache_tag = ("hstu_cross_fwd", traits.cache_tag, lazy_rescale)
+    # V from the K tile: same row stride (DMA layouts are unpadded), read with
+    # K's swizzle. The swizzle XORs whole 16-column blocks and the transposed
+    # reads step rows by multiples of 8, so the reads stay within one block.
+    # (D <= 128: at D=256 the swizzle keys on row bit 3 too.)
+    v_from_k = (
+        shared_kv
+        and use_dma_dbuf
+        and traits.USE_HW_TR
+        and traits.USE_K16
+        and traits.K_STRIDE == traits.V_STRIDE
+        and traits.K_SWZ_ROWMASK <= 7
+    )
+    cache_tag = ("hstu_cross_fwd", traits.cache_tag, lazy_rescale, v_from_k)
     scale_log2e = sm_scale * _LOG2E
 
     allocator = SmemAllocator(
@@ -229,7 +245,9 @@ def build_cross_fwd(
         depth = traits.QK_PREFETCH_DEPTH
         s_lo = s_hi = kv_l2r.ctx.c_zero_v16f32
         for ks in range_constexpr(traits.K_STEPS_QK):
-            if const_expr(use_dma_dbuf and ks == traits.K_STEPS_QK // 2):
+            if const_expr(
+                use_dma_dbuf and not v_from_k and ks == traits.K_STEPS_QK // 2
+            ):
                 kv_g2l.coop_dma_v(kv_start, 0)
                 rocdl.sched_barrier(0)
             s_lo = gemm.mfma_acc(k_lo[ks], q_b_packs[ks], s_lo)
@@ -238,16 +256,38 @@ def build_cross_fwd(
                 k_lo[ks + depth], k_hi[ks + depth] = kv_l2r.load_k_pack_at(ks + depth)
         return s_lo, s_hi
 
+    def _read_v_from_k(kv_l2r, step, k_base):
+        """``read_v_pack`` (gfx950 transposed reads) on a K tile."""
+        ctx = kv_l2r.ctx
+        dc, pks = kv_l2r._pv_steps[step]
+        d_col = (
+            fx.Index(dc * traits.D_CHUNK) + ctx.tr_col_half * 16 + ctx.tr_col_sub * 4
+        )
+        k_row = fx.Index(pks * traits.PV_K_STEP) + ctx.lane_div_32 * 4 + ctx.tr_k_group
+        lo = k_base + k_row * traits.K_STRIDE + ctx.k_swizzle(k_row, d_col)
+        hi = lo + fx.Index(traits.K_SUB_N * traits.K_STRIDE)
+        packs = []
+        for base in (lo, hi):
+            a = kv_l2r.ds_read_tr_v4f16(base)
+            b = kv_l2r.ds_read_tr_v4f16(base + fx.Index(8 * traits.K_STRIDE))
+            packs.append(Vec(a).shuffle(Vec(b), [0, 1, 2, 3, 4, 5, 6, 7]).ir_value())
+        return packs[0], packs[1]
+
     def _gemm2(gemm, kv_l2r, o_accs, p_lo, p_hi, v_base):
         """O += V^T P, each V pack read one step ahead."""
         steps = kv_l2r._pv_steps
         total = kv_l2r.total_pv
-        v_next = kv_l2r.read_v_pack(0, v_base)
+        read = (
+            _read_v_from_k
+            if const_expr(v_from_k)
+            else (lambda l2r, i, base: l2r.read_v_pack(i, base))
+        )
+        v_next = read(kv_l2r, 0, v_base)
         for si in range_constexpr(total):
             dc, pks = steps[si]
             v_lo, v_hi = v_next
             if const_expr(si + 1 < total):
-                v_next = kv_l2r.read_v_pack(si + 1, v_base)
+                v_next = read(kv_l2r, si + 1, v_base)
             o_accs[dc] = gemm.mfma_acc(v_lo, p_lo[pks], o_accs[dc])
             o_accs[dc] = gemm.mfma_acc(v_hi, p_hi[pks], o_accs[dc])
         return o_accs
@@ -379,7 +419,10 @@ def build_cross_fwd(
                     )
                     o_accs = _rescale_if_changed(ctx, o_accs, corr, m_run, m_new)
 
-                if const_expr(use_dma_dbuf):
+                if const_expr(v_from_k):
+                    # K(s) is in LDS since the barrier at the tile's top.
+                    v_base = k_base
+                elif const_expr(use_dma_dbuf):
                     v_base = kv_g2l.v_buf_base(0)
                     wait_lds_copies(0)
                     gpu.barrier()
