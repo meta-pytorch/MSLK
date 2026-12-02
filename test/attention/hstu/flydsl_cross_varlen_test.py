@@ -11,6 +11,7 @@ gfx950 and FlyDSL. ``force_backend`` is process-wide: do not run these tests in
 parallel threads.
 """
 
+import os
 import unittest
 from typing import Any, Dict, List, Optional
 from unittest import mock
@@ -20,7 +21,7 @@ import torch
 from hstu_test_utils import lengths_to_offsets, make_cross_inputs
 from mslk.aiter.routing import force_backend, MSLK
 from mslk.attention.dispatch import hstu_cross
-from mslk.attention.flydsl.hstu import cross_varlen
+from mslk.attention.flydsl.hstu import cross_fwd, cross_varlen
 from mslk.attention.hstu import _reference_backend, _torch_ref as ref
 
 _CUDA = torch.device("cuda")
@@ -124,12 +125,23 @@ def _inputs(
 
 @unittest.skipUnless(_flydsl_gpu(), "requires ROCm, gfx950 and FlyDSL")
 class FlydslCrossVarlenTest(unittest.TestCase):
+    # Which forward MSLK's backend should run: the FlyDSL varlen kernel here
+    # (the dedicated forward turned off); FlydslCrossFwdTest runs every test
+    # again on the dedicated one.
+    FORWARD: Any = cross_varlen
+    FORWARD_ENV: str = "0"
+
+    def setUp(self) -> None:
+        env = mock.patch.dict(os.environ, {"MSLK_HSTU_CROSS_FWD": self.FORWARD_ENV})
+        env.start()
+        self.addCleanup(env.stop)
+
     def _check(self, base: Dict[str, Any], **options: Any) -> None:
         """Forward and backward through the op with MSLK's backend forced, on the
         FlyDSL path, against the reference in fp32."""
         mine, theirs = _leaves(base), _leaves(base, torch.float32)
         args = _call_args(mine, **options)
-        fwd = mock.patch.object(cross_varlen, "cross_fwd", wraps=cross_varlen.cross_fwd)
+        fwd = mock.patch.object(self.FORWARD, "cross_fwd", wraps=self.FORWARD.cross_fwd)
         bwd = mock.patch.object(cross_varlen, "cross_bwd", wraps=cross_varlen.cross_bwd)
         with force_backend(hstu_cross.OP, MSLK), fwd as fwd_spy, bwd as bwd_spy:
             out, M = hstu.cross_hstu_attention(**args)
@@ -334,6 +346,57 @@ class FlydslCrossVarlenTest(unittest.TestCase):
             self.assertFalse(cross_varlen.supports(q, **args))
 
 
+class FlydslCrossFwdTest(FlydslCrossVarlenTest):
+    """Every test above, with the forward on the dedicated FlyDSL kernel
+    (``cross_fwd``), plus the cases only it has."""
+
+    FORWARD = cross_fwd
+    FORWARD_ENV = "1"
+
+    def test_fp16(self) -> None:
+        for causal in (False, True):
+            with self.subTest(causal=causal):
+                base = make_cross_inputs(
+                    6, 384, 160, 2, 1, 128, 128, 0.5,
+                    dtype=torch.float16, device=_CUDA, seed=3,
+                )  # fmt: skip
+                self._check(base, causal=causal)
+
+    def test_lazy_rescale_large_scores(self) -> None:
+        """Scores growing along the KV make the bf16 forward's reference max
+        advance many times, and lag the true max by up to its threshold: the
+        output and M stay as close to the reference as with exact rescaling."""
+        base = _inputs([300, 130, 257], [2000, 700, 1500], heads=2, head_dim=128)
+        ramp = torch.linspace(0.2, 4.0, base["k"].shape[0], device=_CUDA)
+        base["k"] = (base["k"].float() * ramp[:, None, None]).to(torch.bfloat16)
+        args = _call_args(base)
+        q = args.pop("q")
+        ref_out, ref_M = ref.cross_hstu_attention_ref(
+            **_call_args(_leaves(base, torch.float32))
+        )
+        errors = {}
+        for lazy in ("1", "0"):
+            with mock.patch.dict(os.environ, {"MSLK_HSTU_CROSS_FWD_LAZY": lazy}):
+                out, M = cross_fwd.cross_fwd(q, **args)
+            torch.testing.assert_close(M, ref_M.detach(), atol=1e-2, rtol=1e-3)
+            errors[lazy] = (out.float() - ref_out.detach()).norm().item()
+        self.assertLess(errors["1"], 1.5 * errors["0"], errors)
+
+    def test_long_kv(self) -> None:
+        self._check(_inputs([70, 129], [5000, 4097], heads=1, head_dim=128))
+
+    def test_matches_varlen_forward(self) -> None:
+        """Same output as the FlyDSL varlen forward with exact rescaling."""
+        base = _inputs([200, 70, 129], [1000, 300, 520], heads=4, G=2, head_dim=128)
+        args = _call_args(base)
+        q = args.pop("q")
+        with mock.patch.dict(os.environ, {"MSLK_HSTU_CROSS_FWD_LAZY": "0"}):
+            out, M = cross_fwd.cross_fwd(q, **args)
+        ref_out, ref_M = cross_varlen.cross_fwd(q, **args)
+        torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+        torch.testing.assert_close(M, ref_M, atol=1e-4, rtol=0)
+
+
 @unittest.skipUnless(_flydsl_gpu(), "requires ROCm, gfx950 and FlyDSL")
 class CrossBackendPairsTest(unittest.TestCase):
     """Forward and backward route separately, so every backend's backward must
@@ -355,7 +418,9 @@ class CrossBackendPairsTest(unittest.TestCase):
         for name, (base, causal) in cases.items():
             args = _call_args(base, causal=causal)
             q = args.pop("q")
-            dout = torch.randn(q.shape[0], q.shape[1], 64, device=_CUDA, dtype=q.dtype)
+            generator = torch.Generator().manual_seed(1)
+            dout = torch.randn(q.shape[0], q.shape[1], 64, generator=generator)
+            dout = dout.to(_CUDA, q.dtype)
             theirs = _leaves(base, torch.float32)
             ref_out, _ = ref.cross_hstu_attention_ref(
                 **_call_args(theirs, causal=causal)
