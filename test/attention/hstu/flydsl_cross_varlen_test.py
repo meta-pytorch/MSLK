@@ -382,6 +382,17 @@ class FlydslCrossFwdTest(FlydslCrossVarlenTest):
             errors[lazy] = (out.float() - ref_out.detach()).norm().item()
         self.assertLess(errors["1"], 1.5 * errors["0"], errors)
 
+    def test_head_dim_256_long_queries(self) -> None:
+        """Head dim 256 with queries over 128 rows takes 256-row tiles."""
+        for head_dim, hidden_dim in ((128, 256), (256, 256)):
+            for causal in (False, True):
+                with self.subTest(hidden_dim=hidden_dim, causal=causal):
+                    base = _inputs(
+                        [300, 129, 0, 257], [700, 300, 80, 200],
+                        head_dim=head_dim, hidden_dim=hidden_dim,
+                    )  # fmt: skip
+                    self._check(base, causal=causal)
+
     def test_long_kv(self) -> None:
         self._check(_inputs([70, 129], [5000, 4097], heads=1, head_dim=128))
 
