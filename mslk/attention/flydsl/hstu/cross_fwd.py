@@ -36,7 +36,7 @@ def supports(q: torch.Tensor, **kwargs: Any) -> bool:
     return enabled() and "dout" not in kwargs and cross_varlen.supports(q, **kwargs)
 
 
-def _config(head_dim: int) -> Tuple[int, int, int]:
+def _config(head_dim: int, max_q_len: int) -> Tuple[int, int, int]:
     """(block_m, waves, waves_per_eu) for a compute head dim;
     ``MSLK_HSTU_CROSS_FWD_CONFIG=block_m,waves,waves_per_eu`` forces one (for
     tuning and tests)."""
@@ -45,7 +45,9 @@ def _config(head_dim: int) -> Tuple[int, int, int]:
         bm, w, wpe = (int(x) for x in forced.split(","))
         return bm, w, wpe
     if head_dim >= 256:
-        return 128, 4, 1
+        # The O accumulator fills the registers (one wave per SIMD), so more
+        # query rows per K/V tile load pays: 256 rows over 8 waves.
+        return (256, 8, 1) if max_q_len > 128 else (128, 4, 1)
     return 128, 4, 2
 
 
@@ -71,7 +73,7 @@ def cross_fwd(
     total_q, num_heads, d_qk = q.shape
     d_v = value.shape[2]
     head_dim = next(d for d in _COMPUTE_DIMS if d >= max(d_qk, d_v))
-    block_m, waves, wpe = _config(head_dim)
+    block_m, waves, wpe = _config(head_dim, int(max_q_len))
     dtype_str = "bf16" if q.dtype == torch.bfloat16 else "f16"
     shared = shared_kv or v is None
     # As TLX: bf16 only (gfx950's fp16 MFMA has a hazard with the packed fp32
