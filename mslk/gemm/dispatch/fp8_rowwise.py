@@ -95,13 +95,13 @@ def _aiter_triton_out(
     fp8_rowwise.gemm_triton(XQ, WQ, x_scale, w_scale, torch.bfloat16, output)
 
 
-def _operands_valid(
+def _accepts(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
     x_scale: torch.Tensor,
     w_scale: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    use_fast_accum: bool,
+    bias: Optional[torch.Tensor] = None,
+    use_fast_accum: bool = True,
 ) -> bool:
     # What MSLK's kernel accepts (mslk/gemm/flydsl/fp8_rowwise_gemm.py).
     return (
@@ -122,17 +122,6 @@ def _operands_valid(
     )
 
 
-def _accepts(
-    XQ: torch.Tensor,
-    WQ: torch.Tensor,
-    x_scale: torch.Tensor,
-    w_scale: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-    use_fast_accum: bool = True,
-) -> bool:
-    return _operands_valid(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
-
-
 def _accepts_out(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -143,7 +132,7 @@ def _accepts_out(
     use_fast_accum: bool = True,
 ) -> bool:
     return (
-        _operands_valid(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
+        _accepts(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
         and output.dtype == torch.bfloat16
         and output.is_contiguous()
         and output.device == XQ.device
