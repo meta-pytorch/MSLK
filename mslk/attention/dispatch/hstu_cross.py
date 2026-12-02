@@ -7,8 +7,10 @@
 """Which backend serves HSTU cross attention (``mslk::hstu_cross_fwd`` and
 ``mslk::hstu_cross_bwd``) on ROCm.
 
-- ``mslk``: MSLK's FlyDSL varlen attention
-  (``mslk/attention/flydsl/hstu/cross_varlen.py``) for the calls it computes
+- ``mslk``: MSLK's FlyDSL kernels for the calls they compute: the forward on
+  a dedicated cross-attention kernel (``mslk/attention/flydsl/hstu/cross_fwd.py``;
+  ``MSLK_HSTU_CROSS_FWD=0`` falls back to the varlen one), the backward on
+  FlyDSL varlen attention (``mslk/attention/flydsl/hstu/cross_varlen.py``)
   (softmax heads, no truncation or causal targets, f16/bf16, even head dims up
   to 256, gfx950; a backward also needs ``max_q_len``, ``seq_offsets_q``, ``M``
   and ``Out``). Every other call, including empty ones, runs the pure-PyTorch
@@ -65,8 +67,10 @@ _BWD_TABLE = ("mslk.attention.dispatch", "tables/hstu_cross_bwd.csv")
 # Backends are imported on first use. MSLK's backend picks its own kernel: the
 # routing sends every call another backend declines to it, so it cannot decline.
 def _mslk_fwd(q: torch.Tensor, **kwargs: Any) -> Tuple[torch.Tensor, torch.Tensor]:
-    from mslk.attention.flydsl.hstu import cross_varlen
+    from mslk.attention.flydsl.hstu import cross_fwd, cross_varlen
 
+    if cross_fwd.supports(q, **kwargs):
+        return cross_fwd.cross_fwd(q, **kwargs)
     if cross_varlen.supports(q, **kwargs):
         return cross_varlen.cross_fwd(q, **kwargs)
     from mslk.attention.hstu import _reference_backend
