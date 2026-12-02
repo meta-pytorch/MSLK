@@ -1638,8 +1638,12 @@ def _make_flash_attn_generic_traits(
     paged_pid_regs=False,
     head_dim_qk=None,
     head_dim_v=None,
+    force_dma=False,
 ):
-    """Build compile-time traits for ``flash_attn_generic``."""
+    """Build compile-time traits for ``flash_attn_generic``.
+
+    ``force_dma`` turns on the gfx950 global->LDS DMA for K/V at any path
+    (by default only N128 has it)."""
     block_n = 64
     k_sub_n = 32
     warp_size = 64
@@ -1713,6 +1717,7 @@ def _make_flash_attn_generic_traits(
                 has_lds_load_b128
                 and (
                     path == "N128"
+                    or force_dma
                     or (os.getenv("FLYDSL_FLASH_ATTN_FUNC_ENABLE_DMA", "0") == "1")
                 )
             )
