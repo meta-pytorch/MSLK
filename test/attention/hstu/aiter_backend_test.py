@@ -291,7 +291,12 @@ class CrossAiterTest(unittest.TestCase):
             return hstu_cross.FWD_ROUTING.backend_for(q, **args)
 
     def _check(
-        self, head_dim: int, causal: bool, shared_kv: bool, **sizes: Any
+        self,
+        head_dim: int,
+        causal: bool,
+        shared_kv: bool,
+        hidden_dim: Optional[int] = None,
+        **sizes: Any,
     ) -> None:
         base = make_cross_inputs(
             sizes.get("batch", 8),
@@ -300,7 +305,7 @@ class CrossAiterTest(unittest.TestCase):
             2,
             1,
             head_dim,
-            head_dim,
+            head_dim if hidden_dim is None else hidden_dim,
             0.5,
             device=torch.device("cuda"),
             seed=head_dim,
@@ -331,6 +336,16 @@ class CrossAiterTest(unittest.TestCase):
                         head_dim=head_dim, causal=causal, shared_kv=shared_kv
                     ):
                         self._check(head_dim, causal, shared_kv)
+
+    def test_different_value_head_dim(self) -> None:
+        for head_dim, hidden_dim, causal in (
+            (64, 128, False),
+            (64, 128, True),
+            (128, 256, False),
+            (128, 64, False),
+        ):
+            with self.subTest(head_dim=head_dim, hidden_dim=hidden_dim, causal=causal):
+                self._check(head_dim, causal, False, hidden_dim)
 
     def test_long_queries(self) -> None:
         # Queries longer than their KV.
@@ -386,11 +401,15 @@ class CrossAiterTest(unittest.TestCase):
         wide = make_cross_inputs(
             4, 128, 32, 2, 1, 256, 256, 0.5, device=torch.device("cuda")
         )
+        wide_v = make_cross_inputs(
+            4, 128, 32, 2, 1, 128, 256, 0.5, device=torch.device("cuda")
+        )
         for name, args in (
             ("silu", silu),
             ("truncated", truncated),
             ("causal targets", targets),
             ("causal D=256", self._call_args(wide, True)),
+            ("causal DV=256", self._call_args(wide_v, True)),
         ):
             with self.subTest(name):
                 self.assertEqual(self._routed(args), MSLK)

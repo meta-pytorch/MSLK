@@ -120,19 +120,20 @@ def aiter_accepts(
     **kwargs: Any,
 ) -> bool:
     """aiter computes softmax heads only, without truncation, causal targets or
-    GQA, with equal Q/K and V head dims (multiple of 8, <= 256; <= 128 when
-    causal: its causal kernels at D=256 get a few outputs wrong). Backward calls
-    also need ``M``, ``Out``, ``max_q_len`` and ``seq_offsets_q``."""
+    GQA, with Q/K and V head dims that are multiples of 8, the larger <= 256
+    (<= 128 when causal: its causal kernels at D=256 get a few outputs wrong).
+    Backward calls also need ``M``, ``Out``, ``max_q_len`` and
+    ``seq_offsets_q``."""
     value = k if v is None else v
-    head_dim = q.shape[2]
+    head_dim = max(q.shape[2], value.shape[2])
     accepted = (
         num_softmax_heads == q.shape[1]
         and truncate_method == "none"
         and not (causal and num_targets is not None)
         and G == 1
         and q.dtype in (torch.bfloat16, torch.float16)
-        and value.shape[2] == head_dim
-        and head_dim % 8 == 0
+        and q.shape[2] % 8 == 0
+        and value.shape[2] % 8 == 0
         and head_dim <= (128 if causal else 256)
     )
     if "dout" in kwargs:
