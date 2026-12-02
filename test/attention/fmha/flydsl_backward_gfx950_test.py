@@ -9,7 +9,7 @@ from collections.abc import Callable
 import pytest
 import torch
 from mslk.attention import fmha
-from mslk.attention.flydsl.fmha_dropout import philox_keep_mask, philox_offset_increment
+from mslk.attention.flydsl.dropout_philox import draw_dropout_seed, reference_keep_mask
 from mslk.utils.device import is_gfx950
 
 from .case_generation import create_tensors
@@ -402,43 +402,58 @@ def _dropout_inputs(
     return fmha.Inputs(query, key, value, attn_bias=bias), grad, valid
 
 
-def _check_dropout_forward(
-    inputs: fmha.Inputs,
-    reference: torch.Tensor,
-    lse: torch.Tensor,
-    direct: bool,
-) -> fmha.Context:
-    generator = torch.cuda.default_generators[torch.cuda.current_device()]
-    seed, offset = generator.initial_seed(), generator.get_offset()
-    shape = (
+@pytest.mark.parametrize("p", [-0.1, 1.0, 1.1, float("nan"), float("inf")])
+def test_dropout_rejects_invalid_probability(p: float) -> None:
+    device = torch.accelerator.current_accelerator()
+    assert device is not None
+    query = torch.empty(1, 1, 1, 32, device=device)
+    inputs = fmha.Inputs(query, query, query, p=p)
+    with pytest.raises(ValueError, match="dropout probability"):
+        fmha.flydsl.FwOp.apply(inputs, needs_gradient=True)
+    with pytest.raises(ValueError, match="dropout probability"):
+        fmha.flydsl._flydsl_bwd(
+            query,
+            query,
+            query,
+            query,
+            query.new_empty(1, 1, 1),
+            query,
+            scale=32**-0.5,
+            causal_mode=0,
+            dropout_p=p,
+        )
+
+
+def _dropout_forward(inputs: fmha.Inputs) -> fmha.Context:
+    assert not fmha.flydsl.FwOp.not_supported_reasons(inputs)
+    _, context = fmha.flydsl.FwOp.apply(inputs, needs_gradient=True)
+    assert context is not None
+    if inputs.p:
+        # The keep bits are a function of this device seed; only flydsl.BwOp
+        # regenerates them, so the forward pins it.
+        state = context.rng_state
+        assert state is not None
+        assert state.dtype == torch.int64 and state.shape == (1,)
+        assert state.device == inputs.query.device
+        assert context.op_bw is fmha.flydsl.BwOp
+    return context
+
+
+def _keep_mask(
+    rng_state: torch.Tensor | None, inputs: fmha.Inputs
+) -> torch.Tensor | None:
+    if not inputs.p:
+        return None
+    assert rng_state is not None
+    return reference_keep_mask(
+        int(rng_state.item()),
+        inputs.p,
         inputs.query.shape[0],
         inputs.query.shape[2],
         inputs.query.shape[1],
         inputs.key.shape[1],
+        inputs.query.device,
     )
-    increment = ((philox_offset_increment(*shape) + 3) // 4) * 4 if inputs.p else 0
-    if direct:
-        context = fmha.Context(lse=lse, out=reference.to(inputs.query.dtype))
-        if inputs.p:
-            saved_seed, saved_offset = fmha.flydsl._reserve_philox_state(
-                inputs.query.device, *shape
-            )
-            context.rng_state = torch.tensor(
-                [saved_seed, saved_offset], dtype=torch.int64, device="cpu"
-            )
-    else:
-        assert not fmha.flydsl.FwOp.not_supported_reasons(inputs)
-        _, context = fmha.flydsl.FwOp.apply(inputs, needs_gradient=True)
-        assert context is not None
-    assert generator.get_offset() == offset + increment
-    if inputs.p:
-        state = context.rng_state
-        assert state is not None
-        assert state.dtype == torch.int64 and state.device.type == "cpu"
-        assert state.shape == (2,)
-        signed_seed = seed - (1 << 64) if seed >= (1 << 63) else seed
-        assert state.tolist() == [signed_seed, offset]
-    return context
 
 
 def _check_dropout_backward(
@@ -481,27 +496,35 @@ def _run_dropout_case(
         inputs, grad, valid = _dropout_inputs(heads, seqlens, dims, causal, window)
         inputs.p = p
         assert not fmha.flydsl.BwOp.not_supported_reasons(inputs)
-        torch.cuda.manual_seed((1 << 63) + 1234)
-        generator = torch.cuda.default_generators[torch.cuda.current_device()]
-        seed, offset = generator.initial_seed(), generator.get_offset()
-        keep = (
-            philox_keep_mask(
-                seed, offset, p, 2, heads[0], *seqlens, inputs.query.device
-            )
-            if p
-            else None
-        )
+        context = None
+        if direct:
+            rng_state = draw_dropout_seed(inputs.query.device) if p else None
+        else:
+            context = _dropout_forward(inputs)
+            rng_state = context.rng_state
         output, lse, dq, dk, dv = _dropout_reference_grads(
-            inputs.query, inputs.key, inputs.value, grad, keep, p, valid
+            inputs.query,
+            inputs.key,
+            inputs.value,
+            grad,
+            _keep_mask(rng_state, inputs),
+            p,
+            valid,
         )
-        context = _check_dropout_forward(inputs, output, lse, direct)
+        if direct:
+            context = fmha.Context(
+                lse=lse, out=output.to(inputs.query.dtype), rng_state=rng_state
+            )
+        assert context is not None
         _assert_grad_close(context.out, output, "dropout:output")
         _check_dropout_backward(context, inputs, grad, (dq, dk, dv), repeats)
         if p and not direct:
-            next_context = _check_dropout_forward(inputs, output, lse, False)
+            # Each call draws a fresh seed; the first context's backward still
+            # regenerates its own mask.
+            next_context = _dropout_forward(inputs)
             assert next_context.rng_state is not None
             assert context.rng_state is not None
-            assert next_context.rng_state.tolist() != context.rng_state.tolist()
+            assert not torch.equal(next_context.rng_state, context.rng_state)
             _check_dropout_backward(context, inputs, grad, (dq, dk, dv), 1)
 
 
@@ -544,12 +567,40 @@ def test_backward_flydsl_value_dim_dropout() -> None:
     _run_dropout_case((4, 4), 0.5, True, seqlens=(128, 128), dims=(80, 48), direct=True)
 
 
-def test_flydsl_bwd_declines_dropout_on_varlen() -> None:
+def test_flydsl_bwd_accepts_dropout_on_varlen() -> None:
     _require_gfx950_flydsl()
     device = torch._C._get_accelerator().type
     bias = fmha.attn_bias.BlockDiagonalMask.from_seqlens([32, 64])
     query = torch.randn(1, 96, 2, 64, device=device, dtype=torch.bfloat16)
     inputs = fmha.Inputs(query, query.clone(), query.clone(), attn_bias=bias, p=0.1)
-    assert any(
+    assert not any(
         "dropout" in reason for reason in fmha.flydsl.BwOp.not_supported_reasons(inputs)
     )
+
+
+@pytest.mark.parametrize("p,with_seed", [(0.1, False), (0.0, True)])
+def test_flydsl_bwd_rejects_unpaired_dropout_args(p: float, with_seed: bool) -> None:
+    # Without both, the kernel would silently skip dropout.
+    _require_gfx950_flydsl()
+    device = torch._C._get_accelerator().type
+    query = torch.randn(1, 64, 2, 64, device=device, dtype=torch.bfloat16)
+    lse = torch.zeros(1, 2, 64, device=device, dtype=torch.float32)
+    seed = draw_dropout_seed(query.device) if with_seed else None
+    with pytest.raises(ValueError, match="dropout_p and dropout_seed"):
+        fmha.flydsl.BwOp.OPERATOR(
+            query,
+            query,
+            query,
+            query,
+            lse,
+            query,
+            0.125,
+            0,
+            None,
+            None,
+            None,
+            False,
+            -1,
+            seed,
+            p,
+        )
