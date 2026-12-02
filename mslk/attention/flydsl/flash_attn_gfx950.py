@@ -78,6 +78,7 @@ def build_flash_attn_dualwave_swp_module(
     return_lse=False,
     sm_scale=None,
     lse_packed_log2=False,
+    xcd_remap=False,
 ):
     """Build an DUALWAVE_SWP flash_attn launcher for D=64/128 bf16/f16 on gfx950.
 
@@ -143,6 +144,7 @@ def build_flash_attn_dualwave_swp_module(
         return_lse=return_lse,
         sm_scale=sm_scale,
         lse_packed_log2=lse_packed_log2,
+        xcd_remap=xcd_remap,
     )
     traits.BLOCK_N_OUT // traits.BLOCK_N
     _dualwave_swp_cache_tag = (traits.cache_tag, COMBINE_PREFETCH)
