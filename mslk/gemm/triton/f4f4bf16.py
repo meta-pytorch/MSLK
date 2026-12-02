@@ -6,15 +6,15 @@
 
 # pyre-unsafe
 """
-Triton f4f4bf16 GEMM for AMD ROCm (gfx950 / MI350x).
+Triton f4f4bf16 GEMM for AMD ROCm (gfx950 / MI350x and gfx1250 / MI450).
 
 Native MXFP4 only: ``mxfp4_gemm`` uses ``tl.dot_scaled`` with
 ``lhs_format="e2m1"``, ``rhs_format="e2m1"``, ``scale_format="e8m0"``,
-block_size=32 on gfx950 (MI350x) ``v_mfma_scale_f32_*_f8f6f4``.
+block_size=32 with native scaled MFMA on gfx950 and scaled WMMA on gfx1250.
 
 NVFP4 and MXFP4 emulation (dequant→FP8 fallback on gfx942 / MI300X) are
 intentionally not implemented on ROCm — use CUDA for NVFP4/MXFP4_16, and gfx950
-for native MXFP4 block_size=32.
+or gfx1250 for native MXFP4 block_size=32.
 """
 
 from typing import Optional
@@ -224,7 +224,7 @@ def mxfp4_gemm(
     w_scale: torch.Tensor,  # [N, K//32] uint8 (E8M0)
     output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """MXFP4 × MXFP4 → BF16 via native ``tl.dot_scaled`` MFMA (gfx950 only on ROCm)."""
+    """MXFP4 × MXFP4 → BF16 via native ``tl.dot_scaled`` on gfx950 or gfx1250."""
     _require_native_mxfp4()
     # Accept either raw uint8 or torch's packed FP4 dtypes (float4_e2m1fn_x2 for
     # the packed nibble pair, float8_e8m0fnu for the E8M0 scale). The kernel
@@ -275,9 +275,9 @@ def mxfp4_gemm(
 
 
 def _has_native_mxfp4_mfma() -> bool:
-    """True iff `tl.dot_scaled(e2m1, e2m1, e8m0)` has a native MFMA lowering.
+    """True iff `tl.dot_scaled(e2m1, e2m1, e8m0)` has a native scaled matrix lowering.
 
-    gfx950 (MI350x) on ROCm; CUDA SM100+ otherwise."""
+    gfx950 (MI350x) or gfx1250 (MI450) on ROCm; CUDA SM100+ otherwise."""
     if not torch.cuda.is_available():
         return False
     if torch.version.hip is None:
@@ -285,13 +285,13 @@ def _has_native_mxfp4_mfma() -> bool:
     arch = (
         getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
     ).lower()
-    return "gfx950" in arch
+    return "gfx950" in arch or "gfx1250" in arch
 
 
 def _require_native_mxfp4() -> None:
     if not _has_native_mxfp4_mfma():
         raise RuntimeError(
-            "Native MXFP4 GEMM requires gfx950 (MI350) on ROCm. "
+            "Native MXFP4 GEMM requires gfx950 (MI350) or gfx1250 (MI450) on ROCm. "
             "FP4 emulation paths (NVFP4 or dequant→FP8 on gfx942) are not supported."
         )
 
@@ -746,11 +746,11 @@ def f4f4bf16(
     global_scale: Optional[torch.Tensor] = None,
     mxfp4_block_size: int = 32,
 ) -> torch.Tensor:
-    """Triton ROCm implementation of mslk::f4f4bf16 (gfx950 native MXFP4 only)."""
+    """Triton ROCm implementation of mslk::f4f4bf16 (native MXFP4 on gfx950/gfx1250)."""
     if global_scale is not None:
         raise RuntimeError(
             "NVFP4 is not supported on ROCm. Use native MXFP4 "
-            "(mxfp4_block_size=32, global_scale=None) on gfx950."
+            "(mxfp4_block_size=32, global_scale=None) on gfx950 or gfx1250."
         )
     if mxfp4_block_size != 32:
         raise RuntimeError(

@@ -2898,7 +2898,7 @@ _F4F4BF16_AITER_SHAPES: tuple[tuple[int, int, int], ...] = (
 )
 
 
-@skipUnlessGfxArch("gfx950")
+@skipUnlessGfxArch("gfx950", "gfx1250")
 @skipUnlessCudaCapability(10)
 class MXFP4Tests(unittest.TestCase):
     @classmethod
@@ -2958,6 +2958,7 @@ class MXFP4Tests(unittest.TestCase):
             backend == "default"
             and (M, N, K) in _F4F4BF16_AITER_SHAPES
             and torch.version.hip is not None
+            and gfx_arch_in(["gfx950"])
             and is_aiter_available()
         ):
             self.assertEqual(
