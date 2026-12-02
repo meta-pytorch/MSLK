@@ -15,6 +15,12 @@
 #include <unordered_map>
 
 #include <ATen/ATen.h>
+#if defined(MSLK_ENABLE_MI45X_ATEN_GROUPED_GEMM_FALLBACK)
+#include <ATen/cuda/CUDAContext.h>
+#include <limits>
+#include <string>
+#include "ck/ck.hpp"
+#endif
 #include <c10/hip/HIPStream.h>
 
 #include "kernels/fp8_rowwise_preshuffle_kernel_manifest.h"
@@ -140,6 +146,38 @@ at::Tensor f8f8_rowwise_preshuffle_wrapper(
   } else {
     Y = at::empty(out_sizes, XQ.options().dtype(OUTPUT_DTYPE));
   }
+
+
+#if defined(MSLK_ENABLE_MI45X_ATEN_GROUPED_GEMM_FALLBACK)
+  const std::string arch =
+      at::cuda::getCurrentDeviceProperties()->gcnArchName;
+  if (arch.starts_with("gfx1250")) {
+    const int64_t M64 = size_to_dim_(XQ.dim() - 1, XQ.sizes());
+    constexpr auto ck_index_max = std::numeric_limits<ck::index_t>::max();
+    TORCH_CHECK(
+        M64 <= ck_index_max && WQ.size(0) <= ck_index_max &&
+            WQ.size(1) <= ck_index_max,
+        "MSLK-076 CK GEMM dimensions must fit ck::index_t; got M=",
+        M64, ", N=", WQ.size(0), ", K=", WQ.size(1));
+    TORCH_CHECK(
+        N % 16 == 0 && K % 64 == 0,
+        "MFMA preshuffled weights require N divisible by 16 and K divisible by 64.");
+
+    // Undo preshuffle_b_mfma: [N0,K0,4,16,16] -> [N0,16,K0,4,16].
+    // The MI350 MFMA weight layout cannot be consumed by gfx1250's CK path.
+    const auto weights = WQ.reshape({N / 16, K / 64, 4, 16, 16})
+                             .permute({0, 3, 1, 2, 4})
+                             .contiguous()
+                             .reshape({N, K})
+                             .to(at::kFloat);
+    const auto product = at::matmul(
+        XQ.reshape({M, K}).to(at::kFloat), weights.transpose(0, 1));
+    const auto result =
+        product * x_scale.reshape({M, 1}) * w_scale.reshape({1, N});
+    Y.copy_(result.reshape(out_sizes).to(OUTPUT_DTYPE));
+    return Y;
+  }
+#endif
 
   RowwiseKernel heuristic_kernel = rowwise_preshuffle_heuristic_dispatch(M, N, K);
 
