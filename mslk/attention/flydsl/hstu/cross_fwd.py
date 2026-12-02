@@ -63,8 +63,9 @@ def _use_dualwave(q: torch.Tensor, d_qk: int, d_v: int) -> bool:
 
 def _dualwave_fwd(q, k, value, cu_q, cu_kv, max_q_len, max_seq_len, alpha, causal):
     total_q, num_heads, head_dim = q.shape
+    remap = os.environ.get("MSLK_HSTU_CROSS_FWD_XCD_REMAP", "1") == "1"
     run = _dualwave_launcher(
-        num_heads, k.shape[1], head_dim, bool(causal), float(alpha)
+        num_heads, k.shape[1], head_dim, bool(causal), float(alpha), remap
     )
     batch = cu_q.shape[0] - 1
     out = torch.empty_like(q)
@@ -78,7 +79,7 @@ def _dualwave_fwd(q, k, value, cu_q, cu_kv, max_q_len, max_seq_len, alpha, causa
 
 
 @functools.lru_cache(maxsize=64)
-def _dualwave_launcher(num_heads, num_kv_heads, head_dim, causal, sm_scale):
+def _dualwave_launcher(num_heads, num_kv_heads, head_dim, causal, sm_scale, remap):
     from mslk.attention.flydsl.flash_attn_gfx950 import (
         build_flash_attn_dualwave_swp_module,
     )
@@ -94,6 +95,7 @@ def _dualwave_launcher(num_heads, num_kv_heads, head_dim, causal, sm_scale):
         return_lse=True,
         sm_scale=sm_scale,
         lse_packed_log2=True,
+        xcd_remap=remap,
     )
 
 
@@ -150,6 +152,7 @@ def cross_fwd(
         wpe,
         lazy,
         shared,
+        os.environ.get("MSLK_HSTU_CROSS_FWD_XCD_REMAP", "1") == "1",
     )
     q = q.contiguous()
     k = k.contiguous()

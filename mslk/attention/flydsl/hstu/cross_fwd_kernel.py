@@ -70,6 +70,7 @@ def build_cross_fwd(
     waves_per_eu: int = 2,
     lazy_rescale: bool = False,
     shared_kv: bool = False,
+    xcd_remap: bool = True,
 ):
     """Launcher ``fn(q, k, v, out, M, cu_q, cu_kv, batch, max_q, max_kv, stream)``.
 
@@ -127,7 +128,7 @@ def build_cross_fwd(
         and traits.K_STRIDE == traits.V_STRIDE
         and traits.K_SWZ_ROWMASK <= 7
     )
-    cache_tag = ("hstu_cross_fwd", traits.cache_tag, lazy_rescale, v_from_k)
+    cache_tag = ("hstu_cross_fwd", traits.cache_tag, lazy_rescale, v_from_k, xcd_remap)
     scale_log2e = sm_scale * _LOG2E
 
     allocator = SmemAllocator(
@@ -135,6 +136,19 @@ def build_cross_fwd(
     )
     lds_kv_offset = allocator._align(allocator.ptr, 16)
     allocator.ptr = lds_kv_offset + traits.LDS_KV_TOTAL_SIZE * 2
+
+    def _xcd_remap_1d(pid):
+        """Give each XCD (they take workgroups round-robin) a contiguous
+        range of tiles, so a sequence's query tiles share its K/V in one L2."""
+        total = fx.Index(gpu.grid_dim.x)
+        n_xcd = fx.Index(8)
+        per_xcd = (total + n_xcd - fx.Index(1)) // n_xcd
+        tall = total % n_xcd
+        tall = (tall == fx.Index(0)).select(n_xcd, tall)
+        xcd = pid % n_xcd
+        local = pid // n_xcd
+        short_base = tall * per_xcd + (xcd - tall) * (per_xcd - fx.Index(1))
+        return (xcd < tall).select(xcd * per_xcd, short_base) + local
 
     def _pad_mask(ctx, s_lo, s_hi, kv_start):
         """-inf for KV columns at or past the sequence's KV length, on the one
@@ -345,6 +359,8 @@ def build_cross_fwd(
         ctx.init_sequence_indices()
         ctx.init_lds_view()
         ctx.init_thread_mapping()
+        if const_expr(xcd_remap):
+            ctx.block_id = _xcd_remap_1d(ctx.block_id)
         ctx.init_block_mapping()
         ctx.init_sequence_lengths(CuSeqQ, CuSeqKv)
         ctx.init_load_mapping()
@@ -366,8 +382,14 @@ def build_cross_fwd(
             init_args.append(ctx.c_zero_v16f32)
         if const_expr(use_dma_dbuf):
             init_args.append(fx.Index(0))
-            kv_g2l.coop_dma_k(kv_lower, buf_id=0)
-            wait_lds_copies(0)
+
+            def _first_k(*_):
+                kv_g2l.coop_dma_k(kv_lower, buf_id=0)
+                wait_lds_copies(0)
+
+            # Tiles with no work skip the copy: waiting for it behind other
+            # workgroups' traffic is what an empty tile would cost.
+            scf_if_dispatch(kv_lower < kv_upper, _first_k)
 
         loop_results = init_args
         for kv_block_start, it in range(
