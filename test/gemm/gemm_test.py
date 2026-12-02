@@ -4425,6 +4425,22 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):
             torch.ops.mslk.f8f8bf16_rowwise(xq, wq, x_scale, w_scale)
 
+    @skipUnlessGfxArch("gfx950")
+    @parameterized.expand(
+        [((2, 16, 256, 512),), (next(iter(_FP8_ROWWISE_BATCHED_AITER_SHAPES)),)]
+    )
+    def test_batched_fnuz_on_gfx950_names_the_override(
+        self, shape: tuple[int, int, int, int]
+    ) -> None:
+        # As above, for the batched op; the second shape is one its tuning
+        # table routes to aiter.
+        B, M, N, K = shape
+        xq, wq, x_scale, w_scale = self._quantized(B, M, K, n=N)
+        fnuz = torch.float8_e4m3fnuz
+        xq, wq = xq.view(torch.int8).view(fnuz), wq.view(torch.int8).view(fnuz)
+        with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):
+            torch.ops.mslk.f8f8bf16_rowwise_batched(xq, wq, x_scale, w_scale)
+
     @unittest.skipUnless(torch.cuda.device_count() > 1, "requires two AMD GPUs")
     def test_rejects_output_on_another_device(self) -> None:
         xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)

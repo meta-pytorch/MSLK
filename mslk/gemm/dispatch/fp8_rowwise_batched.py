@@ -27,6 +27,7 @@ from typing import Any, Optional, Sequence, Tuple
 import torch
 from mslk.aiter.common import is_aiter_enabled
 from mslk.aiter.routing import MSLK, OpRouting
+from mslk.utils.device import is_gfx950
 
 AITER_TRITON: str = "aiter_triton"
 OP: str = "f8f8bf16_rowwise_batched"
@@ -70,7 +71,8 @@ def _accepts(
         and XQ.dim() == 3
         and WQ.dim() == 3
         and XQ.dtype == WQ.dtype
-        and XQ.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        # The FP8 format the kernel reads on this arch.
+        and XQ.dtype == (torch.float8_e4m3fn if is_gfx950() else torch.float8_e4m3fnuz)
         and x_scale.dtype == w_scale.dtype == torch.float32
         and XQ.is_contiguous()
         and WQ.is_contiguous()
