@@ -172,13 +172,14 @@ class _HstuCrossTuner(OpTuner):
     def _value(inputs: Dict[str, Any]) -> Any:
         return None if inputs["shared_kv"] else inputs["v"]
 
-    def _reference(self, inputs: Dict[str, Any]) -> Any:
-        """The reference's output, M and gradients on the checked prefix, in fp32."""
+    def _reference(self, inputs: Dict[str, Any], grads: bool = True) -> Any:
+        """The reference's output, M and (if ``grads``; else None) gradients on
+        the checked prefix, in fp32."""
         n, nq, nkv = inputs["checked"], inputs["checked_q"], inputs["checked_kv"]
         shared_kv = inputs["shared_kv"]
-        q = inputs["q"][:nq].detach().float().requires_grad_(True)
-        k = inputs["k"][:nkv].detach().float().requires_grad_(True)
-        v = k if shared_kv else inputs["v"][:nkv].detach().float().requires_grad_(True)
+        q = inputs["q"][:nq].detach().float().requires_grad_(grads)
+        k = inputs["k"][:nkv].detach().float().requires_grad_(grads)
+        v = k if shared_kv else inputs["v"][:nkv].detach().float().requires_grad_(grads)
         out, M = _torch_ref.cross_hstu_attention_ref(
             inputs["max_seq_len"],
             inputs["alpha"],
@@ -194,9 +195,11 @@ class _HstuCrossTuner(OpTuner):
             inputs["num_softmax_heads"],
             causal=inputs["causal"],
         )
+        if not grads:
+            return out.detach(), M.detach(), None
         leaves = [q, k] if shared_kv else [q, k, v]
-        grads = list(torch.autograd.grad(out, leaves, inputs["dout"][:nq].float()))
-        return out.detach(), M.detach(), grads
+        dq_dk_dv = torch.autograd.grad(out, leaves, inputs["dout"][:nq].float())
+        return out.detach(), M.detach(), list(dq_dk_dv)
 
     def _forward(self, inputs: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
         return torch.ops.mslk.hstu_cross_fwd(
@@ -242,7 +245,7 @@ class HstuCrossFwdTuner(_HstuCrossTuner):
         return self._forward_errors(out[:nq], M[:nq], *inputs["expected"])
 
     def reference(self, shape: Row, inputs: Dict[str, Any]) -> torch.Tensor:
-        out, M, _ = self._reference(inputs)
+        out, M, _ = self._reference(inputs, grads=False)
         # reference() runs before the tuner copies the inputs.
         inputs["expected"] = (out, M)
         return torch.zeros_like(self._forward_errors(out, M, out, M))
