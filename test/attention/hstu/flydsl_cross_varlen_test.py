@@ -362,6 +362,62 @@ class FlydslCrossVarlenTest(unittest.TestCase):
         self.assertEqual(aiter.call_count, int(expected == "aiter"))
         self.assertTrue(all(torch.isfinite(g).all() for g in grads))
 
+    def test_backward_from_delta_without_out(self) -> None:
+        """A backward given M and Delta (rowsum of Out * dout) but no Out runs
+        the FlyDSL backward, even where the table picks aiter (which needs Out),
+        and matches the reference and the Out-based backward."""
+        for shared_kv in (False, True):
+            with self.subTest(shared_kv=shared_kv):
+                base = _inputs(
+                    [40, 70, 0, 33], [300, 120, 50, 0], heads=2, shared_kv=shared_kv
+                )
+                args = _call_args(base)
+                q = args.pop("q")
+                with force_backend(hstu_cross.OP, MSLK):
+                    out, M = hstu.cross_hstu_attention_fwd(q=q, **args)
+                gen = torch.Generator(device="cuda").manual_seed(0)
+                dout = torch.randn(
+                    out.shape, device=_CUDA, dtype=out.dtype, generator=gen
+                )
+                delta = (out.float() * dout.float()).sum(-1).contiguous()
+                bwd = {
+                    "dout": dout, "k": args["k"], "v": args["v"],
+                    "seq_offsets": args["seq_offsets"], "attn_scale": args["attn_scale"],
+                    "max_seq_len": args["max_seq_len"], "alpha": args["alpha"],
+                    "max_q_len": args["max_q_len"], "seq_offsets_q": args["seq_offsets_q"],
+                    "num_targets": None, "causal": False, "shared_kv": shared_kv, "G": 1,
+                    "num_softmax_heads": 2, "M": M, "Delta": delta, "stride_mm": 0,
+                    "truncate_method": "none", "enable_tma": True, "Out": None,
+                }  # fmt: skip
+                self.assertTrue(cross_varlen.supports(q, **bwd))
+                self.assertFalse(hstu_cross.aiter_accepts(q, **bwd))
+                spies = {
+                    "flydsl": mock.patch.object(
+                        cross_varlen, "cross_bwd", wraps=cross_varlen.cross_bwd
+                    ),
+                    "reference": mock.patch.object(
+                        _reference_backend,
+                        "cross_bwd",
+                        wraps=_reference_backend.cross_bwd,
+                    ),
+                }
+                # The default routing: tables may pick aiter, which declines.
+                with spies["flydsl"] as flydsl, spies["reference"] as reference:
+                    grads = hstu_cross.BWD_ROUTING(q, **bwd)
+                self.assertEqual((flydsl.call_count, reference.call_count), (1, 0))
+                from_out = cross_varlen.cross_bwd(
+                    q, **{**bwd, "Delta": None, "Out": out}
+                )
+                for got, expected in zip(grads, from_out):
+                    torch.testing.assert_close(got, expected, atol=2e-3, rtol=1e-2)
+                theirs = _leaves(base, torch.float32)
+                ref_out, _ = ref.cross_hstu_attention_ref(**_call_args(theirs))
+                ref_out.backward(dout.float())
+                names = ("q", "k") if shared_kv else ("q", "k", "v")
+                expected = _grads(theirs)
+                for name, grad in zip(names, grads):
+                    _assert_close(grad, expected[name], f"d{name}", gradient=True)
+
     def test_other_architectures_run_the_reference(self) -> None:
         base = _inputs([40, 70, 33], [300, 120, 50])
         args = _call_args(base)

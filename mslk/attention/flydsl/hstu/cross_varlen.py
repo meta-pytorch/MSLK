@@ -87,7 +87,9 @@ def supports(
         and _sequences_fit(q, k, value, max_seq_len, max_q_len)
     )
     if accepted and "dout" in kwargs:
-        accepted = kwargs.get("M") is not None and kwargs.get("Out") is not None
+        accepted = kwargs.get("M") is not None and (
+            kwargs.get("Out") is not None or _usable_delta(q, kwargs.get("Delta"))
+        )
     if not accepted or _arch(q.device) != "gfx950":
         return False
     from mslk.flydsl.common import is_flydsl_available
@@ -172,6 +174,17 @@ def _register_backward_op() -> None:
     import mslk.attention.fmha.flydsl  # noqa: F401
 
 
+def _usable_delta(q: torch.Tensor, Delta: Optional[torch.Tensor]) -> bool:
+    """Whether a caller's ``Delta`` (rowsum of ``Out * dout``) can stand in for
+    ``Out``: fp32 ``[T_q, H]`` on q's device, one value per query row and head."""
+    return (
+        Delta is not None
+        and Delta.dtype == torch.float32
+        and tuple(Delta.shape) == (q.shape[0], q.shape[1])
+        and Delta.device == q.device
+    )
+
+
 def _int32(offsets: torch.Tensor) -> torch.Tensor:
     return offsets if offsets.dtype == torch.int32 else offsets.to(torch.int32)
 
@@ -235,24 +248,29 @@ def cross_bwd(
     causal: bool,
     shared_kv: bool,
     M: torch.Tensor,
-    Out: torch.Tensor,
+    Out: Optional[torch.Tensor] = None,
+    Delta: Optional[torch.Tensor] = None,
     **_: Any,
 ) -> List[torch.Tensor]:
     """Gradients ``[dq, dk]`` (``dk`` holds dK+dV) with shared K/V, else
-    ``[dq, dk, dv]``. ``Delta`` is recomputed by the kernel from ``Out``."""
+    ``[dq, dk, dv]``. Uses the caller's ``Delta`` (fp32 ``[T_q, H]``, the
+    rowsum of ``Out * dout``) when given, else computes it from ``Out``."""
     _register_backward_op()
     shared = shared_kv or v is None
     value = k if shared else v
     assert value is not None
     # Packed natural-log LSE [1, H, T_q]; -inf rows (no keys) get zero gradients.
     lse = (M.transpose(0, 1) * _LN2).unsqueeze(0).contiguous()
+    delta = Delta.contiguous() if _usable_delta(q, Delta) else None
+    assert delta is not None or Out is not None
+    grad = dout.contiguous().unsqueeze(0)
     dq, dk, dv, _ = torch.ops.mslk_flydsl.fmha_bwd(
         q.unsqueeze(0),
         k.unsqueeze(0),
         value.unsqueeze(0),
-        Out.unsqueeze(0),
+        grad if delta is not None else Out.unsqueeze(0),  # not read with delta
         lse,
-        dout.contiguous().unsqueeze(0),
+        grad,
         alpha,
         _CAUSAL_BOTTOM_RIGHT if causal else _CAUSAL_NONE,
         _int32(seq_offsets_q),
@@ -264,6 +282,7 @@ def cross_bwd(
         0.0,  # dropout_p
         max_q_len,
         max_seq_len,
+        delta,
     )
     dq, dk, dv = dq[0], dk[0], dv[0]
     if shared:

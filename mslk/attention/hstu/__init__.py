@@ -343,8 +343,10 @@ def cross_hstu_attention_bwd(
     With ``shared_kv``, ``dk`` holds dK+dV and ``dv`` is the same tensor as
     ``dk`` (as in the reference): add only one of them to K's gradient.
 
-    ``Out`` (the forward output, optional) is needed by backends that compute
-    ``Delta`` from it.
+    ``Delta`` (optional) is the rowsum of ``Out * dout`` over the head dim, fp32
+    ``[T_q, H]``; MSLK's FlyDSL backward uses it when given. ``Out`` (the
+    forward output, optional) is needed by backends that compute ``Delta``
+    from it (aiter, and MSLK's backward when ``Delta`` is not given).
 
     ``max_seq_len`` and ``max_q_len`` must bound the KV and query sequence
     lengths, as in :func:`cross_hstu_attention_fwd`; with smaller values the
