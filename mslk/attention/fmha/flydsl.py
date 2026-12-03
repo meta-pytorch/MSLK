@@ -1116,6 +1116,7 @@ def _flydsl_bwd(
     dropout_p: float = 0.0,
     max_seqlen_q: int = -1,
     max_seqlen_k: int = -1,
+    delta: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if not 0.0 <= dropout_p < 1.0:
         raise ValueError("dropout probability must be in [0, 1)")
@@ -1227,10 +1228,20 @@ def _flydsl_bwd(
     _lse_dvec_rows = H * total_m if varlen else B * H * total_m
     LSE_2d = lse.contiguous().view(_lse_dvec_rows, 1)
     stream = torch.cuda.current_stream()
-    # D_vec = rowsum(dO * O) per query row. Use the FlyDSL preprocess kernel
-    # when Dv is even; masked lanes make the shuffle width a power of two.
+    # D_vec = rowsum(dO * O) per query row. A caller that already has it passes
+    # `delta` (fp32, one value per (query row, head) in `out`'s row order, e.g.
+    # [total_m, H] under varlen), and `out` is then not read. Otherwise use the
+    # FlyDSL preprocess kernel when Dv is even; masked lanes make the shuffle
+    # width a power of two.
     _use_preprocess_kernel = Dv % 2 == 0
-    if _use_preprocess_kernel:
+    if delta is not None:
+        if delta.numel() != _lse_dvec_rows:
+            raise ValueError(
+                f"mslk_flydsl::fmha_bwd: delta has {delta.numel()} elements, "
+                f"expected {_lse_dvec_rows} (one per query row and head)"
+            )
+        D_vec = delta.to(torch.float32).contiguous().view(_lse_dvec_rows, 1)
+    elif _use_preprocess_kernel:
         from mslk.attention.flydsl.fmha_bwd_preprocess import (
             compile_fmha_bwd_preprocess,
         )
@@ -1957,6 +1968,7 @@ def _flydsl_bwd_abstract(
     dropout_p: float = 0.0,
     max_seqlen_q: int = -1,
     max_seqlen_k: int = -1,
+    delta: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # db is empty (not None) when no bias gradient was requested: the schema's
     # return arity is fixed, so `apply` keys off numel() rather than None.

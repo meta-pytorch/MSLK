@@ -13,7 +13,7 @@
   FlyDSL varlen attention (``mslk/attention/flydsl/hstu/cross_varlen.py``)
   (softmax heads, no truncation or causal targets, f16/bf16, even head dims up
   to 256, gfx950; a backward also needs ``max_q_len``, ``seq_offsets_q``, ``M``
-  and ``Out``). Every other call, including empty ones, runs the pure-PyTorch
+  and ``Out`` or ``Delta``). Every other call, including empty ones, runs the pure-PyTorch
   reference, except a backward whose fp32 scratch would not fit in memory,
   which goes to ``aiter`` when it can take it. It also serves calls ``aiter``
   declines.
