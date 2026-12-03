@@ -532,8 +532,8 @@ def grouped_ragged_hstu_attention_fwd(
     packed ``group_q``, ``group_k`` (``[T, H, DimQ]``) and ``group_v``
     (``[T, H, DimV]``); ``seq_offsets`` has ``G * Z + 1`` entries,
     ``group_num_targets`` ``G * Z``, and the per-group settings are ``[G]``
-    integer tensors. ``group_offsets`` contains each group's first token
-    offset and must equal ``seq_offsets[::Z]`` (values are not read in validation).
+    integer tensors. Only the length of ``group_offsets`` is used, so it may be
+    on any device (e.g. CPU sequence-index boundaries ``[0, Z, 2Z, ...]``).
 
     ``attn_scale_tensor`` selects the scale mode: ``None`` uses ``1 /`` the
     group's maximum sequence length; ``[G]`` supplies one scale per group
