@@ -33,7 +33,8 @@ and ``[dq, dk, dv]`` otherwise.
 Forward and backward route separately: each has its own table,
 ``tables/hstu_cross_fwd.csv`` and ``tables/hstu_cross_bwd.csv`` (written by
 ``bench/aiter/tune_hstu_cross.py``), and its own default for the calls its
-table does not cover: ``mslk`` for the forward and ``aiter`` for the backward.
+table does not cover: for the forward ``mslk`` where its FlyDSL forward takes
+the call (else ``aiter``), for the backward ``aiter``.
 That is safe because every backend's backward takes any backend's forward
 outputs: ``M`` is the base-2 LSE ``[T_q, H]`` (``-inf`` for query rows with no
 keys) and ``Out`` the forward output, whichever backend computed them.
@@ -160,9 +161,8 @@ def key(
     shared_kv: bool,
     **_: Any,
 ) -> Tuple[Sequence[object], int]:
-    """Table key and bucket. Shared by forward and backward, so both directions
-    of a call route to the same backend (the backward consumes the forward's
-    ``M``)."""
+    """Table key and bucket, the same for forward and backward (each direction
+    has its own table)."""
     value = k if v is None else v
     key_values: List[object] = [
         q.shape[1],
@@ -177,6 +177,17 @@ def key(
     return key_values, max_seq_len
 
 
+def _fwd_default(q: torch.Tensor, **kwargs: Any) -> str:
+    """Forward calls the table does not cover: MSLK where its FlyDSL forward
+    takes the call, else aiter (MSLK's other forward is the slow reference;
+    routing still sends calls aiter declines to MSLK)."""
+    from mslk.attention.flydsl.hstu import cross_fwd, cross_varlen
+
+    if cross_fwd.supports(q, **kwargs) or cross_varlen.supports(q, **kwargs):
+        return MSLK
+    return AITER
+
+
 FWD_ROUTING: OpRouting = OpRouting(
     OP,
     *_FWD_TABLE,
@@ -185,7 +196,7 @@ FWD_ROUTING: OpRouting = OpRouting(
     backends={MSLK: _mslk_fwd, AITER: _aiter_fwd},
     key=key,
     accepts={AITER: aiter_accepts},
-    default=MSLK,
+    default=_fwd_default,
 )
 
 BWD_ROUTING: OpRouting = OpRouting(

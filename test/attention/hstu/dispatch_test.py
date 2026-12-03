@@ -164,9 +164,12 @@ class HstuDispatchTest(unittest.TestCase):
             with self.subTest(op=module.OP):
                 spies = self._spied(module, call, row)
                 for direction, by_backend in spies.items():
+                    called = [b for b, s in by_backend.items() if s.call_count]
+                    self.assertEqual(len(called), 1, direction)
                     default = getattr(module, f"{direction}_ROUTING").default
                     if callable(default):  # depends on the call; see the module
-                        default = module.UNTUNED_DEFAULT
+                        call_args = by_backend[called[0]].call_args
+                        default = default(*call_args.args, **call_args.kwargs)
                     self.assertEqual(by_backend[default].call_count, 1, direction)
 
     def test_untuned_head_counts_take_the_nearest_tuned_ones_choice(self) -> None:
