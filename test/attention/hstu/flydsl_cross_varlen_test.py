@@ -181,11 +181,14 @@ class FlydslCrossVarlenTest(unittest.TestCase):
 
     def test_different_value_head_dim(self) -> None:
         for head_dim, hidden_dim in ((64, 128), (128, 256), (128, 64)):
-            with self.subTest(head_dim=head_dim, hidden_dim=hidden_dim):
-                base = make_cross_inputs(
-                    6, 384, 48, 2, 1, head_dim, hidden_dim, 0.5, device=_CUDA
-                )
-                self._check(base)
+            for causal in (False, True):
+                with self.subTest(
+                    head_dim=head_dim, hidden_dim=hidden_dim, causal=causal
+                ):
+                    base = make_cross_inputs(
+                        6, 384, 48, 2, 1, head_dim, hidden_dim, 0.5, device=_CUDA
+                    )
+                    self._check(base, causal=causal)
 
     def test_empty_sequences(self) -> None:
         # An empty query sequence, and an empty KV sequence (its queries get
@@ -317,6 +320,10 @@ class FlydslCrossVarlenTest(unittest.TestCase):
             "truncate_method": "none", "enable_tma": True, "Out": out,
         }  # fmt: skip
         self.assertTrue(cross_varlen.backward_fits(base["q"], **bwd))
+        # One KV sequence whose fp32 dK/dV would exceed a 4 GiB buffer
+        # descriptor (16M keys x 2 heads x 64 x 4 bytes), whatever the memory.
+        long_kv = {**bwd, "max_seq_len": 1 << 24}
+        self.assertFalse(cross_varlen.backward_fits(base["q"], **long_kv))
         expected = "aiter" if is_aiter_enabled(hstu_cross.OP) else "reference"
         spies = {
             "flydsl": mock.patch.object(
@@ -325,16 +332,21 @@ class FlydslCrossVarlenTest(unittest.TestCase):
             "reference": mock.patch.object(
                 _reference_backend, "cross_bwd", wraps=_reference_backend.cross_bwd
             ),
+            "aiter": mock.patch.object(
+                hstu_cross, "_aiter_bwd", wraps=hstu_cross._aiter_bwd
+            ),
         }
         with (
             mock.patch.object(cross_varlen, "backward_fits", return_value=False),
             force_backend(hstu_cross.OP, MSLK),
             spies["flydsl"] as flydsl,
             spies["reference"] as reference,
+            spies["aiter"] as aiter,
         ):
             grads = hstu_cross.BWD_ROUTING(base["q"], **bwd)
         self.assertEqual(flydsl.call_count, 0)
         self.assertEqual(reference.call_count, int(expected == "reference"))
+        self.assertEqual(aiter.call_count, int(expected == "aiter"))
         self.assertTrue(all(torch.isfinite(g).all() for g in grads))
 
     def test_other_architectures_run_the_reference(self) -> None:
@@ -342,8 +354,11 @@ class FlydslCrossVarlenTest(unittest.TestCase):
         args = _call_args(base)
         q = args.pop("q")
         self.assertTrue(cross_varlen.supports(q, **args))
+        self.assertEqual(hstu_cross._fwd_default(q, **args), MSLK)
         with mock.patch.object(cross_varlen, "_arch", return_value="gfx942"):
             self.assertFalse(cross_varlen.supports(q, **args))
+            # Uncovered forwards go to aiter there, not to the reference.
+            self.assertEqual(hstu_cross._fwd_default(q, **args), hstu_cross.AITER)
 
 
 class FlydslCrossFwdTest(FlydslCrossVarlenTest):
