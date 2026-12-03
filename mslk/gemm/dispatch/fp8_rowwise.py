@@ -52,8 +52,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import torch
 from mslk.aiter.common import is_aiter_enabled
 from mslk.aiter.routing import MSLK, OpRouting
-from mslk.gemm.flydsl.fp8_rowwise_gemm import rowwise_error
-from mslk.utils.device import is_gfx950
+from mslk.gemm.flydsl.fp8_rowwise_gemm import batched_error, rowwise_error
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -165,38 +164,8 @@ def _accepts_batched(
     use_fast_accum: bool = True,
     output: Optional[torch.Tensor] = None,
 ) -> bool:
-    # What MSLK's kernel accepts (mslk/gemm/flydsl/fp8_rowwise_gemm.py).
-    if not (
-        bias is None
-        and use_fast_accum
-        and XQ.dim() == 3
-        and WQ.dim() == 3
-        and XQ.dtype == WQ.dtype
-        # The FP8 format the kernel reads on this arch.
-        and XQ.dtype == (torch.float8_e4m3fn if is_gfx950() else torch.float8_e4m3fnuz)
-        and x_scale.dtype == w_scale.dtype == torch.float32
-        and XQ.is_contiguous()
-        and WQ.is_contiguous()
-        and WQ.device == x_scale.device == w_scale.device == XQ.device
-    ):
-        return False
-    b, m, k = XQ.shape
-    n = WQ.shape[1]
-    return (
-        WQ.shape[0] == b
-        and WQ.shape[2] == k
-        and x_scale.numel() == b * m
-        and w_scale.numel() == b * n
-        and (
-            output is None
-            or (
-                tuple(output.shape) == (b, m, n)
-                and output.dtype == torch.bfloat16
-                and output.is_contiguous()
-                and output.device == XQ.device
-            )
-        )
-    )
+    # The kernel's own rules (mslk/gemm/flydsl/fp8_rowwise_gemm.py).
+    return batched_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum, output) is None
 
 
 def _key(
