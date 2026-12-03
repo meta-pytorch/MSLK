@@ -9,6 +9,7 @@ import unittest
 
 import mslk.gemm  # noqa: F401
 import torch
+from mslk.quantize.shuffle import preshuffle_b_mfma
 from mslk.testing.device import skipUnlessGfxArch, skipUnlessRocm
 from mslk.utils.device import is_gfx950
 from parameterized import parameterized
@@ -105,7 +106,8 @@ class BF16GroupedFallbackTest(unittest.TestCase):
 
 
 @skipUnlessRocm()
-@skipUnlessGfxArch("gfx942", "gfx950")
+@skipUnlessGfxArch("gfx942", "gfx950", "gfx1250")
+@unittest.skipIf(not torch.cuda.is_available(), "GPU unavailable")
 class RowwisePreshuffleFallbackTest(unittest.TestCase):
     @parameterized.expand(
         [
@@ -116,7 +118,14 @@ class RowwisePreshuffleFallbackTest(unittest.TestCase):
     def test_falls_back_to_ck_without_flydsl(self, op: str, dtype: torch.dtype) -> None:
         self.assertIsNone(importlib.util.find_spec("flydsl"))
         device = torch.accelerator.current_accelerator()
-        fp8_dtype = torch.float8_e4m3fn if is_gfx950() else torch.float8_e4m3fnuz
+        fp8_dtype = (
+            torch.float8_e4m3fn
+            if is_gfx950()
+            or torch.cuda.get_device_properties(device).gcnArchName.startswith(
+                "gfx1250"
+            )
+            else torch.float8_e4m3fnuz
+        )
         xq = torch.ones((16, 1024), dtype=torch.bfloat16, device=device).to(fp8_dtype)
         wq = torch.ones((512, 1024), dtype=torch.bfloat16, device=device).to(fp8_dtype)
         x_scale = torch.full((16,), 0.25, dtype=torch.float32, device=device)
@@ -126,4 +135,85 @@ class RowwisePreshuffleFallbackTest(unittest.TestCase):
 
         expected = torch.full((16, 512), 32.0, dtype=dtype, device=device)
         self.assertEqual(actual.dtype, dtype)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def _fp8_dtype(self, device: torch.device) -> torch.dtype:
+        return (
+            torch.float8_e4m3fn
+            if is_gfx950()
+            or torch.cuda.get_device_properties(device).gcnArchName.startswith(
+                "gfx1250"
+            )
+            else torch.float8_e4m3fnuz
+        )
+
+    @parameterized.expand(
+        [
+            ("f8f8bf16_rowwise_preshuffle", torch.bfloat16),
+            ("f8f8f16_rowwise_preshuffle", torch.float16),
+        ]
+    )
+    @unittest.skipIf(not torch.cuda.is_available(), "GPU unavailable")
+    def test_packed_weights_and_leading_dimensions(
+        self, op: str, dtype: torch.dtype
+    ) -> None:
+        self.assertIsNone(importlib.util.find_spec("flydsl"))
+        device = torch.accelerator.current_accelerator()
+        fp8_dtype = self._fp8_dtype(device)
+        # Distinct rows and columns expose an incorrect inverse of MFMA packing.
+        xq = ((torch.arange(16 * 1024, device=device).reshape(2, 8, 1024) % 7) - 3).to(
+            fp8_dtype
+        )
+        wq = ((torch.arange(512 * 1024, device=device).reshape(512, 1024) % 11) - 5).to(
+            fp8_dtype
+        )
+        x_scale = (torch.arange(16, device=device, dtype=torch.float32) + 1) / 32
+        w_scale = (torch.arange(512, device=device, dtype=torch.float32) % 5 + 1) / 16
+        packed_wq = preshuffle_b_mfma(wq)
+        actual = getattr(torch.ops.mslk, op)(xq, packed_wq, x_scale, w_scale)
+        expected = (
+            (
+                xq.float().reshape(16, 1024).matmul(wq.float().T)
+                * x_scale[:, None]
+                * w_scale[None, :]
+            )
+            .reshape(2, 8, 512)
+            .to(dtype)
+        )
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertEqual(actual.dtype, dtype)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @parameterized.expand(
+        [
+            ("f8f8bf16_rowwise_preshuffle", torch.bfloat16),
+            ("f8f8f16_rowwise_preshuffle", torch.float16),
+        ]
+    )
+    @unittest.skipIf(not torch.cuda.is_available(), "GPU unavailable")
+    def test_graph_replay_reads_updated_row_scales(
+        self, op: str, dtype: torch.dtype
+    ) -> None:
+        device = torch.accelerator.current_accelerator()
+        fp8_dtype = self._fp8_dtype(device)
+        xq = torch.ones((16, 1024), dtype=torch.bfloat16, device=device).to(fp8_dtype)
+        wq = preshuffle_b_mfma(
+            torch.ones((512, 1024), dtype=torch.bfloat16, device=device).to(fp8_dtype)
+        )
+        x_scale = torch.full((16,), 0.25, dtype=torch.float32, device=device)
+        w_scale = torch.full((512,), 0.125, dtype=torch.float32, device=device)
+        operator = getattr(torch.ops.mslk, op)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                operator(xq, wq, x_scale, w_scale)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = operator(xq, wq, x_scale, w_scale)
+        x_scale.fill_(0.5)
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = torch.full((16, 512), 64.0, dtype=dtype, device=device)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
