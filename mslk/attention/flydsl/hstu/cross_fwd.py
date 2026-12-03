@@ -52,13 +52,14 @@ def _config(head_dim: int, max_q_len: int) -> Tuple[int, int, int]:
     return 128, 4, 2
 
 
-def _use_dualwave(q: torch.Tensor, d_qk: int, d_v: int) -> bool:
+def _use_dualwave(q: torch.Tensor, d_qk: int, d_v: int, alpha: float) -> bool:
     """MSLK's gfx950 dual-wave kernel (two wave groups alternating softmax and
-    MFMA) takes bf16 with equal Q/K and V head dims of 64 or 128. fp16 stays
-    off it: its softmax can overflow fp16 at large scores."""
+    MFMA) takes bf16 with equal Q/K and V head dims of 64 or 128, and a
+    positive scale (it takes the row max before scaling). fp16 stays off it:
+    its softmax can overflow fp16 at large scores."""
     if os.environ.get("MSLK_HSTU_CROSS_FWD_DUALWAVE", "1") == "0":
         return False
-    return q.dtype == torch.bfloat16 and d_qk == d_v and d_qk in (64, 128)
+    return q.dtype == torch.bfloat16 and d_qk == d_v and d_qk in (64, 128) and alpha > 0
 
 
 def _dualwave_fwd(q, k, value, cu_q, cu_kv, max_q_len, max_seq_len, alpha, causal):
@@ -120,7 +121,7 @@ def cross_fwd(
     value = k if (shared_kv or v is None) else v
     total_q, num_heads, d_qk = q.shape
     d_v = value.shape[2]
-    if _use_dualwave(q, d_qk, d_v):
+    if _use_dualwave(q, d_qk, d_v, alpha):
         return _dualwave_fwd(
             q.contiguous(), k.contiguous(), value.contiguous(),
             cross_varlen._int32(seq_offsets_q), cross_varlen._int32(seq_offsets),

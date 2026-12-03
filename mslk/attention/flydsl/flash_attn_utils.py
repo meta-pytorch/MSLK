@@ -2199,7 +2199,11 @@ def _make_dualwave_swp_traits(
     xcd_remap=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits."""
-    assert not lse_packed_log2 or varlen
+    # The split-K combine writes the natural-log [B, H, S] LSE itself.
+    assert not lse_packed_log2 or (varlen and int(num_kv_splits) == 1)
+    # The softmax takes the row max before scaling, so the scale must be > 0.
+    assert sm_scale is None or sm_scale > 0, f"sm_scale must be > 0, got {sm_scale}"
+
     # Tile shape and wave geometry follow the gfx950 dual-wave 8-wave CTA.
     block_m = 256
     block_n = 64

@@ -86,6 +86,10 @@ def build_cross_fwd(
     ``shared_kv`` (``v`` is ``k``): on the DMA path the PV product reads V
     from the K tile already in LDS, so K/V is loaded once."""
     assert not (lazy_rescale and causal)
+    # The kernel maps 32 query rows to each wave (MFMA 32 layout).
+    assert block_m == 32 * num_waves, (
+        f"block_m ({block_m}) must be 32 rows per wave ({num_waves} waves)"
+    )
     gpu_arch = get_rocm_arch()
     fwg = 64 * num_waves
     traits = _make_flash_attn_generic_traits(
@@ -472,6 +476,11 @@ def build_cross_fwd(
                     yield_args.append(cur_buf)
             loop_results = yield yield_args
 
+        if const_expr(use_dma_dbuf):
+            # The last tile's next-K prefetch (and, reading V from K, nothing
+            # else) may still be landing in LDS: finish it before the workgroup
+            # exits and its LDS is reallocated.
+            wait_lds_copies(0)
         store.finalize_o(loop_results)
         _store_m(ctx, M, loop_results[0], loop_results[1])
 
@@ -530,9 +539,10 @@ def build_cross_fwd(
         cf = compiled.get(key)
         st = fx.Stream(stream)
         if cf is None:
+            # Compiling with live tensors also launches the kernel once.
             with CompilationContext.compile_hints(hints):
-                cf = flyc.compile(launch, *args, batch, max_q, max_kv, st)
-            compiled[key] = cf
+                compiled[key] = flyc.compile(launch, *args, batch, max_q, max_kv, st)
+            return None
         return cf(*args, batch, max_q, max_kv, st)
 
     run.traits = traits
