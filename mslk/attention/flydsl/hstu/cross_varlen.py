@@ -96,18 +96,38 @@ def backward_fits(
     *,
     k: torch.Tensor,
     v: Optional[torch.Tensor],
+    max_seq_len: int,
+    max_q_len: int,
     shared_kv: bool = False,
     **_: Any,
 ) -> bool:
-    """Whether the FlyDSL backward's fp32 scratch fits in the memory available
-    now (free on the device plus what PyTorch has cached but not allocated).
+    """Whether the FlyDSL backward can run this call: within its addressing
+    limits, and with its fp32 scratch fitting in the memory available now (free
+    on the device plus what PyTorch has cached but not allocated).
 
-    The kernel accumulates dK and dV in fp32 for every query head (before
-    reducing GQA heads) and dQ in fp32, possibly split, at its compute head dim:
-    about ``4 * H * D * 2 * (T_kv + T_q)`` bytes, several times the inputs at
-    long KV (e.g. 58 GiB for 30M KV tokens with 4 heads at D=128)."""
+    - Addressing: the kernel reaches each sequence through one buffer
+      descriptor, so one sequence's inputs and fp32 gradients must each stay
+      under 4 GiB (the check the FlyDSL fmha op applies to its own calls).
+    - Scratch: the kernel accumulates dK and dV in fp32 for every query head
+      (before reducing GQA heads) and dQ in fp32, possibly split, at its compute
+      head dim: about ``4 * H * D * 2 * (T_kv + T_q)`` bytes, several times the
+      inputs at long KV (e.g. 58 GiB for 30M KV tokens with 4 heads at D=128).
+    """
+    from mslk.attention.fmha import flydsl as fmha_flydsl
+
     value = k if (shared_kv or v is None) else v
     head_dim = max(q.shape[2], value.shape[2])
+    d_pad = next(d for d in fmha_flydsl._BWD_GFX950_HEAD_DIMS if d >= head_dim)
+    if fmha_flydsl._gfx950_addressing_reasons(
+        q.unsqueeze(0),
+        k.unsqueeze(0),
+        value.unsqueeze(0),
+        max_q_len,
+        max_seq_len,
+        d_pad,
+        q.shape[0] * q.shape[1],
+    ):
+        return False
     compute_dim = next(d for d in (64, 128, _HEAD_DIM_MAX) if d >= head_dim)
     need = 4 * q.shape[1] * compute_dim * 2 * (k.shape[0] + q.shape[0])
     free, _ = torch.cuda.mem_get_info(q.device)
