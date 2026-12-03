@@ -612,6 +612,33 @@ class AutogradWiringTest(unittest.TestCase):
             self._assert_all(args["v"].grad, 3)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
+class HostGroupOffsetsTest(unittest.TestCase):
+    """The grouped ops use only the length of group_offsets, so callers may
+    keep it on the CPU (as sequence-index boundaries)."""
+
+    def test_cpu_group_offsets_match_device_ones(self) -> None:
+        device = torch.device("cuda")
+        gen = torch.Generator().manual_seed(0)
+        args = _grouped_args(device, shared_kv=False)
+        for name in ("q", "k", "v"):
+            args[name] = torch.randn(args[name].shape, generator=gen).to(
+                device, args[name].dtype
+            )
+        host = dict(args, group_offsets=torch.tensor([0, Z, 2 * Z]))
+        out = torch.ops.mslk.hstu_grouped_fwd(**args)
+        out_host = torch.ops.mslk.hstu_grouped_fwd(**host)
+        torch.testing.assert_close(out_host, out, atol=0, rtol=0)
+        dout = torch.randn(out.shape, generator=gen).to(device, out.dtype)
+        grads = {}
+        for name, fwd in (("device", args), ("host", host)):
+            bwd = _grouped_bwd_args(fwd, dout=dout)
+            torch.ops.mslk.hstu_grouped_bwd(**bwd)
+            grads[name] = (bwd["dq"], bwd["dk"], bwd["dv"])
+        for a, b in zip(grads["host"], grads["device"]):
+            torch.testing.assert_close(a, b)
+
+
 class RoutingTest(unittest.TestCase):
     """Routing modules: q-first calling convention, shared fwd/bwd keys, and
     table headers that match the declared columns."""

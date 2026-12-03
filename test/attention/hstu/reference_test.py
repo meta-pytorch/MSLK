@@ -677,6 +677,19 @@ def _grouped_args(**overrides):
     return args
 
 
+def test_grouped_group_offsets_only_length_matters():
+    """group_offsets may be token offsets or sequence-index boundaries, on any
+    device: only its length (G + 1) is used."""
+    args = _grouped_args(
+        q=_rand(13, 2, 4, seed=5), k=_rand(13, 2, 4, seed=6), v=_rand(13, 2, 4, seed=7)
+    )
+    token = grouped_ragged_hstu_attention_ref(**args)
+    sequence_index = grouped_ragged_hstu_attention_ref(
+        **dict(args, group_offsets=torch.tensor([0, 1, 2], dtype=torch.int64))
+    )
+    torch.testing.assert_close(token, sequence_index, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "op,args,match",
     [
@@ -785,7 +798,7 @@ def _grouped_args(**overrides):
         (
             grouped_ragged_hstu_attention_ref,
             _grouped_args(group_offsets=torch.tensor([0, 13])),
-            "group_offsets must equal",
+            r"group_offsets must have shape \[3\]",
         ),
         (
             grouped_ragged_hstu_attention_ref,

@@ -52,8 +52,9 @@ def _check_index(
     ref: torch.Tensor,
     length: Optional[int] = None,
     min_length: int = 0,
+    any_device: bool = False,
 ) -> None:
-    """A 1-D integer metadata tensor on q's device."""
+    """A 1-D integer metadata tensor, on q's device unless ``any_device``."""
     if t.dtype not in _INDEX_DTYPES:
         _fail(f"{name} must be int32 or int64, got {t.dtype}")
     if t.dim() != 1:
@@ -62,7 +63,8 @@ def _check_index(
         _fail(f"{name} must have length {length}, got {t.shape[0]}")
     if t.shape[0] < min_length:
         _fail(f"{name} must have at least {min_length} entries, got {t.shape[0]}")
-    _check_same_device(t, ref, name)
+    if not any_device:
+        _check_same_device(t, ref, name)
 
 
 def _check_float(t: torch.Tensor, name: str, ref: torch.Tensor) -> None:
@@ -395,7 +397,9 @@ def validate_grouped_fwd(
     _check_qkv(q, k, v, self_attention=True)
     if Z < 1:
         _fail(f"Z must be >= 1, got {Z}")
-    _check_index(group_offsets, "group_offsets", q, min_length=2)
+    # Only its length is used, so it may stay on the host (e.g. the CPU group
+    # boundaries callers keep for their own bookkeeping).
+    _check_index(group_offsets, "group_offsets", q, min_length=2, any_device=True)
     G = group_offsets.shape[0] - 1
     _check_index(seq_offsets, "seq_offsets", q, length=G * Z + 1)
     _check_num_targets(num_targets, G * Z, q)

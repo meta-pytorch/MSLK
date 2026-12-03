@@ -536,8 +536,9 @@ def grouped_ragged_hstu_attention_ref(
         q, k, v, num_targets, alpha, invalid_attn_mask_type: as in
             :func:`ragged_hstu_attention_ref`.
         seq_offsets: ``[G * Z + 1]`` cumulative token offsets of every sequence.
-        group_offsets: ``[G + 1]`` token offset of each group's first sequence;
-            must equal ``seq_offsets[::Z]``.
+        group_offsets: ``[G + 1]`` group boundaries (any integer values and
+            device, e.g. sequence indices ``[0, Z, 2Z, ...]`` or token offsets
+            ``seq_offsets[::Z]``); only its length is used.
         max_seq_len_tensor: ``[G]`` per-group max length; every sequence of
             group g must fit.
         max_attn_len_tensor, full_attn_size_tensor, contextual_seq_len_tensor:
@@ -564,8 +565,11 @@ def grouped_ragged_hstu_attention_ref(
             f"seq_offsets must describe G * Z = {num_groups} * {Z} sequences, "
             f"got {batch}"
         )
-    if _check_offsets("group_offsets", group_offsets, total) != offsets[::Z]:
-        raise ValueError("group_offsets must equal seq_offsets[::Z]")
+    if group_offsets.ndim != 1 or group_offsets.numel() != num_groups + 1:
+        raise ValueError(
+            f"group_offsets must have shape [{num_groups + 1}] (G + 1), "
+            f"got {tuple(group_offsets.shape)}"
+        )
 
     def per_group(name: str, values: torch.Tensor) -> List[int]:
         if values.ndim != 1 or values.numel() != num_groups:
