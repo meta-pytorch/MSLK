@@ -21,6 +21,8 @@ from torch._utils_internal import justknobs_check
 from . import attn_bias, ck, cutlass, flash, flash3, flash_mtia, flydsl, triton_splitk
 from .common import AttentionBwOpBase, AttentionFwOpBase, Inputs
 
+from . import rocm_aiter
+
 T = TypeVar("T", Type[AttentionFwOpBase], Type[AttentionBwOpBase])
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -199,6 +201,29 @@ def _run_priority_list(
     raise NotImplementedError(msg)
 
 
+def _should_use_aiter(inp: Inputs) -> bool:
+    """Check the AITER tuning table for this shape."""
+    try:
+        from .routing.fmha import should_use_aiter
+
+        causal = inp.attn_bias is not None and type(inp.attn_bias).__name__ in (
+            "LowerTriangularMask",
+            "LowerTriangularFromBottomRightMask",
+        )
+        return should_use_aiter(
+            head_dim=inp.query.shape[-1],
+            dtype=inp.query.dtype,
+            num_heads=inp.query.shape[-2] if inp.query.ndim == 4 else 1,
+            num_kv_heads=inp.key.shape[-2] if inp.key.ndim == 4 else 1,
+            causal=causal,
+            seqlen=inp.query.shape[1],
+            seqlen_kv=inp.key.shape[1],
+            device=inp.device,
+        )
+    except ImportError:
+        return False
+
+
 def _dispatch_fw_priority_list(
     inp: Inputs, needs_gradient: bool
 ) -> Sequence[Type[AttentionFwOpBase]]:
@@ -218,6 +243,8 @@ def _dispatch_fw_priority_list(
                 flydsl.FwOp,
             ]
         )
+        if _should_use_aiter(inp):
+            priority_list_ops.appendleft(rocm_aiter.FwOp)
     # pyrefly: ignore [bad-argument-type]
     priority_list_ops.append(triton_splitk.FwOp)
     if not needs_gradient:
@@ -298,6 +325,8 @@ def _dispatch_bw(
             ck.BwOp,
             flydsl.BwOp,
         ]
+        if _should_use_aiter(inp):
+            priority_list_ops.insert(0, rocm_aiter.BwOp)
 
     # NOTE: If we have a variable seqlen `attn_bias`, we need to get a BW pass
     # that supports the LSE format
