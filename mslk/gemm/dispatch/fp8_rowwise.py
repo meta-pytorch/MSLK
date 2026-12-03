@@ -45,7 +45,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import torch
 from mslk.aiter.common import is_aiter_enabled
 from mslk.aiter.routing import MSLK, OpRouting
-from mslk.utils.device import is_gfx950
+from mslk.gemm.flydsl.fp8_rowwise_gemm import rowwise_error
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -107,22 +107,11 @@ def _accepts(
     bias: Optional[torch.Tensor] = None,
     use_fast_accum: bool = True,
 ) -> bool:
-    # What MSLK's kernel accepts (mslk/gemm/flydsl/fp8_rowwise_gemm.py).
+    # The kernel's own rules (mslk/gemm/flydsl/fp8_rowwise_gemm.py); the
+    # output's dtype only matters when an output is given.
     return (
-        bias is None
-        and use_fast_accum
-        and XQ.dtype == WQ.dtype
-        # The FP8 format the kernel reads on this arch.
-        and XQ.dtype == (torch.float8_e4m3fn if is_gfx950() else torch.float8_e4m3fnuz)
-        and x_scale.dtype == w_scale.dtype == torch.float32
-        and WQ.dim() == 2
-        and XQ.dim() >= 1
-        and XQ.shape[-1] == WQ.shape[1]
-        and XQ.is_contiguous()
-        and WQ.is_contiguous()
-        and x_scale.numel() == math.prod(XQ.shape[:-1])
-        and w_scale.numel() == WQ.shape[0]
-        and WQ.device == x_scale.device == w_scale.device == XQ.device
+        rowwise_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum, torch.bfloat16)
+        is None
     )
 
 
@@ -136,13 +125,10 @@ def _accepts_out(
     use_fast_accum: bool = True,
 ) -> bool:
     return (
-        _accepts(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
-        and output.dtype == torch.bfloat16
-        and output.is_contiguous()
-        and output.device == XQ.device
-        and output.dim() >= 1
-        and output.shape[-1] == WQ.shape[0]
-        and math.prod(output.shape[:-1]) == math.prod(XQ.shape[:-1])
+        rowwise_error(
+            XQ, WQ, x_scale, w_scale, bias, use_fast_accum, torch.bfloat16, output
+        )
+        is None
     )
 
 

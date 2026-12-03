@@ -187,6 +187,140 @@ def _run(
     )
 
 
+# The operand rules of the rowwise ops. Each function returns the message of
+# the first rule a call breaks, or None when it is valid: the ops raise with
+# it, and their routing (mslk/gemm/dispatch/fp8_rowwise.py) sends aiter only
+# calls with none, so the two accept the same calls.
+
+
+def _operand_error(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    use_fast_accum: bool,
+) -> Optional[str]:
+    """The rules every rowwise op shares, the CK ops' contract.
+
+    The FP8 flavour follows the MFMA the kernels issue, OCP E4M3 on gfx950 and
+    the fnuz encoding on gfx942, whatever torch's FP8 default is set to.
+    """
+    if XQ.dtype != WQ.dtype:
+        return f"XQ and WQ dtypes must match, got {XQ.dtype} vs {WQ.dtype}"
+    gfx950 = is_gfx950()
+    fp8_dtype = torch.float8_e4m3fn if gfx950 else torch.float8_e4m3fnuz
+    if XQ.dtype != fp8_dtype:
+        arch = "gfx950" if gfx950 else "gfx942"
+        msg = f"XQ and WQ must be {fp8_dtype} on {arch}, got {XQ.dtype}"
+        if gfx950 and XQ.dtype == torch.float8_e4m3fnuz:
+            msg += (
+                "; MSLK_ROCM_FORCE_FP8FNUZ_TYPE makes MSLK quantize to fnuz, "
+                "which these kernels do not read on gfx950"
+            )
+        return msg
+    if x_scale.dtype != torch.float32 or w_scale.dtype != torch.float32:
+        return "Scales must be float32."
+    if not use_fast_accum:
+        return "AMD does not support disabling use_fast_accum."
+    if bias is not None:
+        return "AMD does not support fused bias."
+    if not (XQ.is_cuda and XQ.is_contiguous()):
+        return "XQ must be contiguous"
+    if not (WQ.is_cuda and WQ.is_contiguous()):
+        return "WQ must be contiguous"
+    if not (WQ.device == x_scale.device == w_scale.device == XQ.device):
+        return "XQ, WQ and scales must be on the same device"
+    return None
+
+
+def _output_error(
+    output: torch.Tensor,
+    rows: int,
+    n: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Optional[str]:
+    """The rules for a caller-provided output."""
+    # As CK: the leading dims only have to flatten to the rows of XQ.
+    if not (
+        output.dim() >= 1 and output.shape[-1] == n and prod(output.shape[:-1]) == rows
+    ):
+        return f"output must hold {rows} rows of {n}, got {tuple(output.shape)}"
+    if output.dtype != dtype:
+        return f"output must be {dtype}"
+    if output.device != device:
+        return "output must be on XQ's device"
+    # The kernel writes it in place, so a contiguous copy would be written instead.
+    if not output.is_contiguous():
+        return "output must be contiguous"
+    return None
+
+
+def rowwise_error(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    use_fast_accum: bool,
+    dtype: torch.dtype,
+    output: Optional[torch.Tensor] = None,
+) -> Optional[str]:
+    """``f8f8bf16_rowwise``, ``f8f8f16_rowwise`` and ``f8f8bf16_rowwise_out``
+    (``dtype`` is the output's)."""
+    err = _operand_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
+    if err is not None:
+        return err
+    if WQ.dim() != 2:
+        return f"WQ must be [N, K], got {tuple(WQ.shape)}"
+    if not (XQ.dim() >= 1 and XQ.shape[-1] == WQ.shape[1]):
+        return f"K mismatch: XQ {tuple(XQ.shape)} vs WQ {tuple(WQ.shape)}"
+    n = WQ.shape[0]
+    m = prod(XQ.shape[:-1])
+    if x_scale.numel() != m:
+        return "x_scale must have one value per row"
+    if w_scale.numel() != n:
+        return "w_scale must have one value per column"
+    if output is not None:
+        return _output_error(output, m, n, dtype, XQ.device)
+    return None
+
+
+def batched_error(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    use_fast_accum: bool,
+    output: Optional[torch.Tensor] = None,
+) -> Optional[str]:
+    """``f8f8bf16_rowwise_batched``."""
+    err = _operand_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
+    if err is not None:
+        return err
+    if XQ.dim() != 3 or WQ.dim() != 3:
+        return "Inputs must have 3 dimensions, with the first being batch."
+    batch, m, k = XQ.shape
+    if WQ.shape[0] != batch or WQ.shape[2] != k:
+        return f"XQ {tuple(XQ.shape)} and WQ {tuple(WQ.shape)} do not match"
+    n = WQ.shape[1]
+    if x_scale.numel() != batch * m:
+        return "x_scale must have one value per row"
+    if w_scale.numel() != batch * n:
+        return "w_scale must have one value per column"
+    if output is not None:
+        if tuple(output.shape) != (batch, m, n):
+            return f"output must be {(batch, m, n)}, got {tuple(output.shape)}"
+        return _output_error(output, batch * m, n, torch.bfloat16, XQ.device)
+    return None
+
+
+def _raise_on(error: Optional[str]) -> None:
+    torch._check(error is None, lambda: str(error))
+
+
 def check_rowwise_operands(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -196,63 +330,8 @@ def check_rowwise_operands(
     use_fast_accum: bool,
 ) -> None:
     """The CK rowwise ops' operand contract, shared by the plain and preshuffle
-    ops.
-
-    The FP8 flavour follows the MFMA the kernels issue, OCP E4M3 on gfx950 and
-    the fnuz encoding on gfx942, whatever torch's FP8 default is set to.
-    """
-    torch._check(
-        XQ.dtype == WQ.dtype,
-        lambda: f"XQ and WQ dtypes must match, got {XQ.dtype} vs {WQ.dtype}",
-    )
-    gfx950 = is_gfx950()
-    fp8_dtype = torch.float8_e4m3fn if gfx950 else torch.float8_e4m3fnuz
-
-    def fp8_message() -> str:
-        arch = "gfx950" if gfx950 else "gfx942"
-        msg = f"XQ and WQ must be {fp8_dtype} on {arch}, got {XQ.dtype}"
-        if gfx950 and XQ.dtype == torch.float8_e4m3fnuz:
-            msg += (
-                "; MSLK_ROCM_FORCE_FP8FNUZ_TYPE makes MSLK quantize to fnuz, "
-                "which these kernels do not read on gfx950"
-            )
-        return msg
-
-    torch._check(XQ.dtype == fp8_dtype, fp8_message)
-    torch._check(
-        x_scale.dtype == torch.float32 and w_scale.dtype == torch.float32,
-        lambda: "Scales must be float32.",
-    )
-    torch._check(
-        use_fast_accum, lambda: "AMD does not support disabling use_fast_accum."
-    )
-    torch._check(bias is None, lambda: "AMD does not support fused bias.")
-    torch._check(XQ.is_cuda and XQ.is_contiguous(), lambda: "XQ must be contiguous")
-    torch._check(WQ.is_cuda and WQ.is_contiguous(), lambda: "WQ must be contiguous")
-    torch._check(
-        WQ.device == XQ.device
-        and x_scale.device == XQ.device
-        and w_scale.device == XQ.device,
-        lambda: "XQ, WQ and scales must be on the same device",
-    )
-
-
-def _check_output(
-    output: torch.Tensor,
-    rows: int,
-    n: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> None:
-    # As CK: the leading dims only have to flatten to the rows of XQ.
-    torch._check(
-        output.dim() >= 1 and output.shape[-1] == n and prod(output.shape[:-1]) == rows,
-        lambda: f"output must hold {rows} rows of {n}, got {tuple(output.shape)}",
-    )
-    torch._check(output.dtype == dtype, lambda: f"output must be {dtype}")
-    torch._check(output.device == device, lambda: "output must be on XQ's device")
-    # The kernel writes it in place, so a contiguous copy would be written instead.
-    torch._check(output.is_contiguous(), lambda: "output must be contiguous")
+    ops."""
+    _raise_on(_operand_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum))
 
 
 def _rowwise(
@@ -265,20 +344,13 @@ def _rowwise(
     dtype: torch.dtype,
     output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    check_rowwise_operands(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
-    torch._check(WQ.dim() == 2, lambda: f"WQ must be [N, K], got {tuple(WQ.shape)}")
-    torch._check(
-        XQ.dim() >= 1 and XQ.shape[-1] == WQ.shape[1],
-        lambda: f"K mismatch: XQ {tuple(XQ.shape)} vs WQ {tuple(WQ.shape)}",
+    _raise_on(
+        rowwise_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum, dtype, output)
     )
     n, k = WQ.shape
     m = prod(XQ.shape[:-1])
-    torch._check(x_scale.numel() == m, lambda: "x_scale must have one value per row")
-    torch._check(w_scale.numel() == n, lambda: "w_scale must have one value per column")
     if output is None:
         output = XQ.new_empty((*XQ.shape[:-1], n), dtype=dtype)
-    else:
-        _check_output(output, m, n, dtype, XQ.device)
     if m == 0 or n == 0 or k == 0:
         # A contraction over nothing sums to zero.
         return output.zero_()
@@ -345,31 +417,11 @@ def matmul_f8f8bf16_rowwise_batched(
     output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """FlyDSL impl of ``mslk::f8f8bf16_rowwise_batched``."""
-    check_rowwise_operands(XQ, WQ, x_scale, w_scale, bias, use_fast_accum)
-    torch._check(
-        XQ.dim() == 3 and WQ.dim() == 3,
-        lambda: "Inputs must have 3 dimensions, with the first being batch.",
-    )
+    _raise_on(batched_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum, output))
     batch, m, k = XQ.shape
-    torch._check(
-        WQ.shape[0] == batch and WQ.shape[2] == k,
-        lambda: f"XQ {tuple(XQ.shape)} and WQ {tuple(WQ.shape)} do not match",
-    )
     n = WQ.shape[1]
-    torch._check(
-        x_scale.numel() == batch * m, lambda: "x_scale must have one value per row"
-    )
-    torch._check(
-        w_scale.numel() == batch * n, lambda: "w_scale must have one value per column"
-    )
     if output is None:
         output = XQ.new_empty((batch, m, n), dtype=torch.bfloat16)
-    else:
-        torch._check(
-            tuple(output.shape) == (batch, m, n),
-            lambda: f"output must be {(batch, m, n)}, got {tuple(output.shape)}",
-        )
-        _check_output(output, batch * m, n, torch.bfloat16, XQ.device)
     if batch == 0 or m == 0 or n == 0 or k == 0:
         return output.zero_()
     _run(XQ, WQ, x_scale, w_scale, output, batch, m, n, k)
