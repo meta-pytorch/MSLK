@@ -15,10 +15,11 @@ from typing import Any, Dict
 
 import mslk.attention.hstu as hstu
 import torch
-from hstu_test_utils import make_cross_inputs, make_grouped_inputs, make_ragged_inputs
 from mslk.aiter.routing import force_backend, MSLK
 from mslk.attention.dispatch import hstu_cross, hstu_grouped, hstu_ragged
 from mslk.attention.hstu import _reference_backend, _torch_ref as ref
+
+from .hstu_test_utils import make_cross_inputs, make_grouped_inputs, make_ragged_inputs
 
 CUDA = torch.device("cuda")
 
