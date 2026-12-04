@@ -127,7 +127,7 @@ def _dense_generic_tile(
     has_bias: bool = False,
 ):
     # Short-query tile: single-wave 32-row Q tile for Lq <= 32.
-    # Halves padding waste for W1/W2 cross-attention shapes.
+    # Halves the padding waste of short-query (Lq <= 32) attention.
     if seq_len <= 32 and dtype_str in ("bf16", "f16"):
         return 32, 64, "N32"
     if head_dim in (64, 128) and dtype_str in ("bf16", "f16"):
