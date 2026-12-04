@@ -1481,6 +1481,11 @@ def _flydsl_bwd(
             _dropout_arg,
             dropout_threshold,
             dropout_rp,
+            # HSTU arguments (unused by FMHA).
+            _seqstart_q_arg,
+            0,
+            0,
+            0,
             stream,
         )
         wide_addressing = (
@@ -1569,6 +1574,10 @@ def _flydsl_bwd(
                 _dropout_arg,
                 dropout_threshold,
                 dropout_rp,
+                _seqstart_q_arg,
+                0,
+                0,
+                0,
                 stream,
             )
             compiled_gfx950 = flyc.compile(launch_gfx950, *args_compile)

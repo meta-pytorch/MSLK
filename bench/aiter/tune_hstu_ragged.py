@@ -11,8 +11,8 @@ shapes in ``bench/aiter/untuned/hstu_ragged.csv`` and updates
 ``mslk/attention/dispatch/tables/hstu_ragged.csv`` (see :mod:`mslk.aiter.tuning`).
 Needs the pinned aiter and a gfx950 GPU.
 
-A measured call is forward + backward, since one table row routes both. MSLK's
-backend (the pure-PyTorch reference) is checked but not timed. Shapes are synthetic:
+A measured call is forward + backward, since one table row routes both. Every
+backend is checked against the reference and timed. Shapes are synthetic:
 about ``TOKENS`` tokens in sequences of length ``[N / 2, N]``, SiLU heads.
 Each output is divided by the reference's largest magnitude before comparing
 with the public TLX test tolerance (8e-3).
@@ -26,7 +26,6 @@ from typing import Any, Dict, List
 import mslk.attention.hstu  # noqa: F401  (registers the HSTU ops)
 import torch
 from mslk.aiter import tuning
-from mslk.aiter.routing import MSLK
 from mslk.aiter.tuning import OpTuner, Row
 from mslk.attention.dispatch.hstu_ragged import BACKENDS, BUCKET_COLUMN, KEY_COLUMNS, OP
 from mslk.attention.hstu import _torch_ref
@@ -55,7 +54,6 @@ class HstuRaggedTuner(OpTuner):
     backends = BACKENDS
     atol = rtol = 8e-3
     outputs = ("dq", "dk", "dv")
-    untimed_backends = (MSLK,)
 
     def make_inputs(self, shape: Row) -> Dict[str, Any]:
         H, D, DV = int(shape["H"]), int(shape["D"]), int(shape["DV"])
