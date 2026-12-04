@@ -177,12 +177,14 @@ __configure_mslk_test_rocm () {
     ./attention/hstu/lazy_import_test.py
     ./attention/hstu/mslk_backend_test.py
     ./attention/hstu/reference_test.py
+    ./attention/sdpa/sdpa_test.py
   )
   # aiter is optional: run the ops that route to it once more with it switched
   # off, so MSLK's own paths are tested as users without aiter get them.
   export no_aiter_tests=(
     ./aiter/routing_test.py
     ./attention/hstu/*_test.py
+    ./attention/sdpa/sdpa_test.py
   )
 }
 

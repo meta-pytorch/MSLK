@@ -54,6 +54,9 @@ on:
       - 'mslk/attention/dispatch/**'
       - 'mslk/attention/aiter/**'
       - 'test/attention/hstu/**'
+      # SDPA ops on the fmha backends
+      - 'mslk/attention/sdpa/**'
+      - 'test/attention/sdpa/**'
       # FlyDSL GEMM ops
       - 'mslk/gemm/flydsl/**'
       # Arbitrates which backend serves each GEMM op on ROCm
