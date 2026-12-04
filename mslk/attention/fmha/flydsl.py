@@ -1262,12 +1262,13 @@ def _flydsl_bwd(
     # `_lse_dvec_rows` above).
     alloc_m = total_m if varlen else B * total_m
     alloc_n = total_n if varlen else B * total_n
-    dV_out = torch.zeros(alloc_n * H_kv * D, 1, device=device, dtype=torch.float32)
-    dK_out = torch.zeros(alloc_n * H_kv * D, 1, device=device, dtype=torch.float32)
-    dQ_out = torch.zeros(alloc_m * H * D, 1, device=device, dtype=torch.float32)
-
     gpu_arch = torch.cuda.get_device_properties(device).gcnArchName
     _is_gfx950 = "gfx950" in gpu_arch
+    # The gfx950 MFMA path allocates its own per-query-head dV/dK below.
+    if not _is_gfx950 or _is_small_attn(D, M, N):
+        dV_out = torch.zeros(alloc_n * H_kv * D, 1, device=device, dtype=torch.float32)
+        dK_out = torch.zeros(alloc_n * H_kv * D, 1, device=device, dtype=torch.float32)
+    dQ_out = torch.zeros(alloc_m * H * D, 1, device=device, dtype=torch.float32)
     if (Dqk, Dv) != (D, D) and not _is_gfx950:
         raise NotImplementedError(
             "mslk_flydsl::fmha_bwd: value head dim != query head dim needs gfx950, "
@@ -1447,10 +1448,20 @@ def _flydsl_bwd(
             )
         else:
             dQ_out = dQ_out.view(alloc_m * H, D)
-        # dV/dK per-query-head (uncompacted [B,N,H,D]) under ck_scope_dvdk --
-        # see compile_fmha_bwd_dqdkdv_mfma_gfx950's own docstring/kwarg doc.
-        dV_out = torch.zeros(alloc_n * H, D, device=device, dtype=torch.float32)
-        dK_out = torch.zeros(alloc_n * H, D, device=device, dtype=torch.float32)
+        # MHA writes dK/dV in the output dtype directly; GQA writes f32 per query
+        # head (ck_scope_dvdk), reduced over each KV head's group below.
+        direct_dkv = (
+            heads_per_kv == 1 and not deterministic and Dqk % 4 == 0 and Dv % 4 == 0
+        )
+        if direct_dkv:
+            # Varlen keys past the last sequence have no writer.
+            dkv_alloc = torch.zeros if varlen else torch.empty
+            dK = dkv_alloc(alloc_n * H, Dqk, device=device, dtype=dtype)
+            dV = dkv_alloc(alloc_n * H, Dv, device=device, dtype=dtype)
+            dK_out, dV_out = _as_i16(dK), _as_i16(dV)
+        else:
+            dV_out = torch.zeros(alloc_n * H, D, device=device, dtype=torch.float32)
+            dK_out = torch.zeros(alloc_n * H, D, device=device, dtype=torch.float32)
         args_gfx950 = (
             Q_4d,
             K_4d,
@@ -1535,12 +1546,11 @@ def _flydsl_bwd(
                 D_QK=Dqk,
                 D_V=Dv,
                 wide_addressing=wide_addressing,
+                direct_dkv=direct_dkv,
             )
-            # flyc.compile executes the kernel once (JIT warm run) -- dQ (and
-            # dV/dK, always atomic-add under ck_scope_dvdk's per-query-head
-            # scope) would otherwise bake a spurious extra atomic contribution
-            # into the real output before the real call below even runs (same
-            # precedent as the old dqdkdv path above / every gfx950 kernel test).
+            # flyc.compile executes the kernel once (JIT warm run) -- dQ (and,
+            # outside the direct store, dV/dK) are atomic-added, so the warm run
+            # writes into scratch copies rather than the real outputs.
             tmp_dV = torch.zeros_like(dV_out)
             tmp_dK = torch.zeros_like(dK_out)
             tmp_dQ = torch.zeros_like(dQ_out)
@@ -1621,21 +1631,22 @@ def _flydsl_bwd(
                     dq_src[start:end], dq_converted[start:end], end - start, stream
                 )
             dq = dq_converted.view(out_b, out_m, H, D)
-        # GQA-combine: dV/dK came back per-query-head ([B,N,H,D], H not Hkv).
-        # Reduce across the heads_per_kv group and convert to output dtype.
-        # heads_per_kv==1 (MHA/no GQA): sum over a size-1 axis, a no-op.
-        dk = (
-            dK_out.view(out_b, out_n, H, D)[..., :Dqk]
-            .unflatten(2, (H_kv, heads_per_kv))
-            .sum(3)
-            .to(dtype)
-        )
-        dv = (
-            dV_out.view(out_b, out_n, H, D)[..., :Dv]
-            .unflatten(2, (H_kv, heads_per_kv))
-            .sum(3)
-            .to(dtype)
-        )
+        if direct_dkv:
+            dk = dK.view(out_b, out_n, H, Dqk)
+            dv = dV.view(out_b, out_n, H, Dv)
+        else:
+            dk = (
+                dK_out.view(out_b, out_n, H, D)[..., :Dqk]
+                .unflatten(2, (H_kv, heads_per_kv))
+                .sum(3)
+                .to(dtype)
+            )
+            dv = (
+                dV_out.view(out_b, out_n, H, D)[..., :Dv]
+                .unflatten(2, (H_kv, heads_per_kv))
+                .sum(3)
+                .to(dtype)
+            )
         # Drop the trailing sink element before reshaping; it absorbed the
         # stores from masked-off tail lanes and is not part of the gradient.
         if emit_dbias:

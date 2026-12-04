@@ -127,6 +127,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     hstu_no_dq: bool = False,
     hstu_direct_dkv: bool = False,
     hstu_shared_dkv: bool = False,
+    direct_dkv: bool = False,
 ):
     """FUSED dQ + dV + dK in one N-tile-gridded kernel (gfx950/CDNA4 only),
     using the trload pipeline: Q/K/V/dO are loaded once and S/dP/P/dS are
@@ -210,11 +211,14 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     # Sorted: hstu_targets = num_targets (B) then sequence ids by decreasing length (B).
     HSTU_SORTED = HSTU and hstu_sorted and not HSTU_GROUPED
     HSTU_NO_DQ = HSTU and hstu_no_dq
-    # HSTU_DIRECT: no zero fill or f32 scratch; every dK/dV row has exactly one writer.
+    # Direct dK/dV: stored in the input dtype, no zero fill or f32 scratch; every
+    # dK/dV row has exactly one writer.
     HSTU_DIRECT = HSTU and hstu_direct_dkv
     HSTU_SHARED = HSTU_DIRECT and hstu_shared_dkv
-    if HSTU_DIRECT:
+    DIRECT_DKV = HSTU_DIRECT or direct_dkv
+    if DIRECT_DKV:
         assert D_QK % 4 == 0 and D_V % 4 == 0 and not deterministic
+        assert heads_per_kv == 1
         assert not HSTU_SHARED or D_QK == D_V
     if HSTU:
         assert varlen and causal_mode == CAUSAL_NONE and window_left < 0
@@ -294,16 +298,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     MFMA_K = 16
     MFMA_LK = 8
     K_STEPS = D // MFMA_K
-    # HSTU: the Q/K side (S = Q K^T, dK, dQ) runs at DQ_C and the V side (dP,
-    # dV) at D: with D_QK < D_V (say 64 / 256) the padded Q/K columns are
-    # zeros and skipping them saves their MFMAs. DQ_C is D_QK rounded up to
-    # 32, or to 64 past 64: the dQ step splits DQ_C / 16 subtiles over the 4
-    # waves, and an uneven split (6 at 96) gives wrong dQ.
-    DQ_C = (
-        min(D, -(-D_QK // 32) * 32 if D_QK <= 64 else -(-D_QK // 64) * 64)
-        if hstu is not None
-        else D
-    )
+    # Q/K-side width; must split evenly over 4 waves in 16-col subtiles (96 breaks dQ).
+    DQ_C = min(D, -(-D_QK // 32) * 32 if D_QK <= 64 else -(-D_QK // 64) * 64)
     fm = arith.FastMathFlags.fast
 
     BLOCK_SIZE = 256
@@ -320,10 +316,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     _SPLIT_EPI = HSTU_SILU and HSTU_NO_DQ and not has_bias and not has_dropout
     # Not on 64-key tiles with the dQ step: there it costs a wave per SIMD.
     _STAGE_DKV = (
-        HSTU_DIRECT
-        and D_QK % 64 == 0
-        and D_V % 64 == 0
-        and (HSTU_NO_DQ or BLOCK_N > 64)
+        DIRECT_DKV and D_QK % 64 == 0 and D_V % 64 == 0 and (HSTU_NO_DQ or BLOCK_N > 64)
     )
     _DKV_SROW = D + 8
     WAVE_N_TILES = BLOCK_N // 32  # 2 (BLOCK_N=64 fixed)
@@ -745,12 +738,13 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # from head_idx // heads_per_kv.
         #
         # wide_addressing (chosen by the host for tensors of 2 GiB or more) and
-        # HSTU (packed tensors routinely pass 2^31 bytes): the
+        # HSTU (packed tensors routinely pass 2^31 bytes), and the direct dK/dV
+        # store (its descriptors cover only this sequence's key rows): the
         # buffer descriptors of Q/dO/dQ and K/V/dK/dV are rebased to this CTA's
         # sequence (64-bit base, see the *_rsrc setup below), so the row helpers
         # return rows RELATIVE to q_start/k_start and only in-sequence offsets are
         # 32-bit. Otherwise rows are global, from each tensor's start.
-        if const_expr(wide_addressing or HSTU):
+        if const_expr(wide_addressing or HSTU or DIRECT_DKV):
             q_row0 = k_row0 = fx.Index(0)
         else:
             q_row0, k_row0 = q_start, k_start
@@ -826,18 +820,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             big = nbytes > fx.Index(0xFFFFFFFF)
             return big.select(fx.Index(0xFFFFFFFF), nbytes)
 
-        def _rebased(tensor, row0, row_pitch, elem_bytes):
-            """Descriptor from row `row0` of a packed per-token tensor."""
-            return _bops.create_buffer_resource(
-                tensor,
-                max_size=False,
-                num_records_bytes=_bytes_left(
-                    total_m_idx - row0, row_pitch * fx.Index(elem_bytes)
-                ),
-                base_byte_offset=row0 * row_pitch * fx.Index(elem_bytes),
-            )
-
-        if const_expr(wide_addressing or HSTU):
+        if const_expr(wide_addressing or HSTU or DIRECT_DKV):
             # Rows in the whole Q-side / K-side tensors (B collapses to 1 under varlen).
             if const_expr(varlen):
                 q_rows_total = total_m_idx
@@ -992,7 +975,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 fx.Int32,
             ).ir_value()
 
-        if const_expr(wide_addressing or HSTU):
+        if const_expr(wide_addressing or HSTU or DIRECT_DKV):
             dq_bytes_left = _bytes_left(q_rows_left, n_heads_idx * fx.Index(D * 4))
             dkv_bytes_left = _bytes_left(k_rows_left, _dkv_out_heads * fx.Index(D * 4))
             dq_rsrc = _make_raw_f32_rsrc(
@@ -1026,9 +1009,19 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             # Wide plain-store path (see above): needs the
             # ptr<8> ordinary buffer_store descriptor (buffer_ops.buffer_store), distinct
             # from the raw <4xi32> atomic rsrc built above for the GQA-combine path.
-            if const_expr(HSTU_DIRECT):
-                dk_store_rsrc = _rebased(dK, k_start, n_heads_idx * fx.Index(D_QK), 2)
-                dv_store_rsrc = _rebased(dV, k_start, n_heads_idx * fx.Index(D_V), 2)
+            if const_expr(DIRECT_DKV):
+
+                def _kv_out_rsrc(tensor, dim):
+                    row_bytes = _dkv_out_heads * fx.Index(dim * _ELEM_BYTES)
+                    return _bops.create_buffer_resource(
+                        tensor,
+                        max_size=False,
+                        num_records_bytes=_bytes_left(k_rows_left, row_bytes),
+                        base_byte_offset=k_start * row_bytes,
+                    )
+
+                dk_store_rsrc = _kv_out_rsrc(dK, D_QK)
+                dv_store_rsrc = _kv_out_rsrc(dV, D_V)
             elif const_expr(not (_dvdk_atomic and not _use_ck_scope_dvdk)):
                 dv_store_rsrc = _bops.create_buffer_resource(
                     dV, base_byte_offset=dkv_seq_bytes, num_records_bytes=dkv_bytes_left
@@ -2762,7 +2755,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 d_col_abs0 = d_full * fx.Index(16) + lane_div_16 * 4
                 d_ok0 = d_col_abs0 < fx.Index(D)
                 flat_col0 = fx.Int32(fx.Index(kv_row_g) * fx.Index(D) + d_col_abs0)
-                if const_expr(HSTU_DIRECT):
+                if const_expr(DIRECT_DKV):
                     hstu_dk_vals = [
                         Vec(dk_finals[acc_i])[r] * store_scale_cst for r in range(4)
                     ]

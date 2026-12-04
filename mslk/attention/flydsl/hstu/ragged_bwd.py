@@ -170,7 +170,7 @@ def hstu_ragged_bwd(
         block_m, block_n = 32, 64
     if dim >= 64 and 0 < max_attn_len <= _SMALL_WINDOW:
         block_m, block_n = 32, 64
-    split = num_softmax_heads == 0 and split_dq(
+    split = split_dq(
         dim,
         dim_qk,
         dim_v,
@@ -178,6 +178,7 @@ def hstu_ragged_bwd(
         max_attn_len,
         full_attn_size,
         lower=invalid_attn_mask_type == "lower_triangular",
+        softmax=num_softmax_heads > 0,
     )
     if split and dim == 128:
         block_m, block_n = 32, 192
@@ -258,6 +259,7 @@ def hstu_ragged_bwd(
             spec,
             arch,
             (max_attn_len, contextual_seq_len, full_attn_size),
+            d_vec=d_vec,
         )
 
     launch_bwd(
@@ -290,12 +292,26 @@ def split_dq(
     full_attn_size: int = 0,
     grouped: bool = False,
     lower: bool = True,
+    softmax: bool = False,
 ) -> bool:
-    """Whether SiLU heads compute dQ with :mod:`.ragged_bwd_dq` and dK / dV
-    with the fused kernel minus its dQ step. ``seq_len``: the max sequence
-    length (ragged) or the mean (grouped). Needs Dqk % 32 == 0, Dv % 16 == 0."""
+    """Whether dQ comes from :mod:`.ragged_bwd_dq` and dK / dV from the fused
+    kernel minus its dQ step. ``seq_len``: the max sequence length (ragged) or
+    the mean (grouped). Needs Dqk % 32 == 0, Dv % 16 == 0."""
     if dim_qk % 32 or dim_v % 16:
         return False
+    if softmax:
+        # Small windows keep the fused kernel unless its dQ atomics pile up:
+        # Dqk 128+ with windows of 64+ keys or a full-attention suffix.
+        return (
+            lower
+            and not grouped
+            and dim >= 64
+            and (
+                max_attn_len == 0
+                or max_attn_len >= 256
+                or (dim_qk >= 128 and (max_attn_len >= 64 or full_attn_size > 0))
+            )
+        )
     if dim == 128:
         return (
             not grouped

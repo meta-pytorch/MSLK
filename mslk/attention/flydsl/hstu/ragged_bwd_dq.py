@@ -6,12 +6,13 @@
 
 # pyre-unsafe
 
-"""HSTU backward dQ for SiLU heads on gfx950 (ragged or grouped), no atomics.
+"""HSTU backward dQ on gfx950 (ragged or grouped), no atomics.
 
 A block owns 128 query rows of one (sequence, head), 32 per wave, with Q and
 dO in registers as MFMA B operands; it loops over the visible 32-key K/V tiles
-in LDS: S^T = K Q^T, dP^T = V dO^T, dS^T = dP^T c silu'(alpha S^T), then
-dQ^T += K^T dS^T with dS^T fed straight from the accumulators.
+in LDS: S^T = K Q^T, dP^T = V dO^T, then dS^T = dP^T c silu'(alpha S^T) (SiLU)
+or P^T (dP^T - D) (softmax), and dQ^T += K^T dS^T with dS^T fed straight from
+the accumulators.
 """
 
 import functools
@@ -35,6 +36,7 @@ def build_ragged_bwd_dq(
     spec: MaskSpec,
     arch: str,
     grouped: bool = False,
+    softmax: bool = False,
 ):
     import flydsl.compiler as flyc  # pyre-ignore[21]
     import flydsl.expr as fx  # pyre-ignore[21]
@@ -101,6 +103,7 @@ def build_ragged_bwd_dq(
         dout: fx.Tensor,
         dq_out: fx.Tensor,
         row_scale: fx.Tensor,
+        d_vec: fx.Tensor,
         seq_offsets: fx.Tensor,
         num_targets: fx.Tensor,
         num_seqs: fx.Int32,
@@ -276,7 +279,6 @@ def build_ragged_bwd_dq(
             + (l16 % fx.Int32(4)) * fx.Int32(4)
         ) * fx.Int32(2)
 
-        # alpha is folded into c_lane: dQ carries alpha.
         m_lane = mw0 + l32
         q_regs, do_regs = [], []
         for s in range_constexpr(QK_STEPS):
@@ -284,10 +286,19 @@ def build_ragged_bwd_dq(
         for s in range_constexpr(V_STEPS):
             do_regs.append(load8(dout, row8_v, m_lane, fx.Int32(2 * s) + h))
         m_safe = (m_lane < seq_len).select(m_lane, fx.Int32(0))
-        c_lane = (
-            fx.Float32(row_scale[fx.Int64(head * total_tokens + seq_start + m_safe)])
-            * alpha
+        rs_lane = fx.Float32(
+            row_scale[fx.Int64(head * total_tokens + seq_start + m_safe)]
         )
+        if const_expr(softmax):
+            # Natural-log LSE; dQ is scaled by alpha at the store.
+            neg_lse2 = rs_lane * fx.Float32(-_LOG2E)
+            alpha2 = alpha * fx.Float32(_LOG2E)
+            d_lane = fx.Float32(
+                d_vec[fx.Int64((seq_start + m_safe) * num_heads + head)]
+            )
+        else:
+            # alpha is folded into c_lane: dQ carries alpha.
+            c_lane = rs_lane * alpha
         m_id = _to_id(m_lane)
 
         pre_end, main_start, main_end = _kv_tiles()
@@ -433,15 +444,26 @@ def build_ragged_bwd_dq(
                 ds_vals = []
                 for r in range_constexpr(16):
                     n_abs = n0 + fx.Int32(8 * (r // 4) + r % 4) + h * fx.Int32(4)
-                    x = fx.Float32(Vec(s_acc)[r]) * alpha
-                    e = fx.exp2(x * fx.Float32(-_LOG2E), fastmath="afn")
-                    sig = fx.Float32(
-                        fx.rocdl.rcp(
-                            fx.Float32.ir_type, (fx.Float32(1.0) + e).ir_value()
+                    if const_expr(softmax):
+                        p = fx.exp2(
+                            fx.Float32(Vec(s_acc)[r]) * alpha2 + neg_lse2,
+                            fastmath="afn",
                         )
-                    )
-                    g = c_lane * sig * (fx.Float32(1.0) + x * (fx.Float32(1.0) - sig))
-                    dsv = fx.Float32(Vec(dp_acc)[r]) * g
+                        dsv = p * (fx.Float32(Vec(dp_acc)[r]) - d_lane)
+                    else:
+                        x = fx.Float32(Vec(s_acc)[r]) * alpha
+                        e = fx.exp2(x * fx.Float32(-_LOG2E), fastmath="afn")
+                        sig = fx.Float32(
+                            fx.rocdl.rcp(
+                                fx.Float32.ir_type, (fx.Float32(1.0) + e).ir_value()
+                            )
+                        )
+                        g = (
+                            c_lane
+                            * sig
+                            * (fx.Float32(1.0) + x * (fx.Float32(1.0) - sig))
+                        )
+                        dsv = fx.Float32(Vec(dp_acc)[r]) * g
                     if const_expr(masked):
                         dsv = _visible(m_lane, m_id, n_abs).select(dsv, fx.Float32(0.0))
                     ds_vals.append(dsv)
@@ -531,6 +553,8 @@ def build_ragged_bwd_dq(
                 for gq in range_constexpr(4):
                     grp4 = fx.Int32(dt * 8 + 2 * gq) + h
                     vals = [fx.Float32(Vec(dq_fin[dt])[4 * gq + e]) for e in range(4)]
+                    if const_expr(softmax):
+                        vals = [x * alpha for x in vals]
                     fx.make_view(fx.get_iter(dq_out[row, head, None]), row4_qk)[
                         grp4, None
                     ].store(Vec.from_elements(vals, fx.Float32).to(elem_dtype))
@@ -543,6 +567,7 @@ def build_ragged_bwd_dq(
         dout: fx.Tensor,
         dq_out: fx.Tensor,
         row_scale: fx.Tensor,
+        d_vec: fx.Tensor,
         seq_offsets: fx.Tensor,
         num_targets: fx.Tensor,
         num_seqs: fx.Int32,
@@ -566,6 +591,7 @@ def build_ragged_bwd_dq(
             dout,
             dq_out,
             row_scale,
+            d_vec,
             seq_offsets,
             num_targets,
             num_seqs,
@@ -599,11 +625,13 @@ def dq_runner(
     arch: str,
     mask_ints=(0, 0, 0),
     grouped: bool = False,
+    d_vec=None,
 ):
     """Return ``run(dq_out)`` writing dQ into contiguous ``dq_out``. Ragged:
     ``meta`` is int32 num_targets, ``num_tiles`` query tiles per sequence.
     Grouped: ``meta`` is grouped_bwd_metadata at BLOCK_M, ``num_tiles`` its
-    slot count."""
+    slot count. Softmax: ``row_scale`` is the natural-log LSE [H, T] and
+    ``d_vec`` rowsum(dO * Out) [T, H]."""
     from mslk.flydsl.jit import run_compiled
 
     num_tokens, num_heads, dim_qk = q.shape
@@ -614,6 +642,7 @@ def dq_runner(
         spec,
         arch,
         grouped,
+        d_vec is not None,
     )
     seqs = seq_offsets.to(torch.int32)
     tensors = [t.contiguous() for t in (q, k, v, dout)]
@@ -624,6 +653,7 @@ def dq_runner(
             *tensors,
             dq_out,
             row_scale.view(-1),
+            (row_scale if d_vec is None else d_vec).view(-1),
             seqs,
             meta,
             seq_offsets.shape[0] - 1,
