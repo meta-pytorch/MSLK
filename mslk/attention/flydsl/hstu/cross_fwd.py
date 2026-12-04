@@ -131,7 +131,7 @@ def cross_fwd(
     block_m, waves, wpe = _config(head_dim, int(max_q_len))
     dtype_str = "bf16" if q.dtype == torch.bfloat16 else "f16"
     shared = shared_kv or v is None
-    # As TLX: bf16 only (gfx950's fp16 MFMA has a hazard with the packed fp32
+    # bf16 only (gfx950's fp16 MFMA has a hazard with the packed fp32
     # subtract this softmax compiles to), distinct K/V, non-causal.
     lazy = (
         dtype_str == "bf16"
