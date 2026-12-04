@@ -502,5 +502,66 @@ class CrossBackendPairsTest(unittest.TestCase):
                             )
 
 
+_AOT_COMPILE = """
+from mslk.attention.flydsl.hstu import cross_fwd_aot as A
+for c in A.AOT_CONFIGS:
+    if c["heads"] == 2 and not c["causal"] and c["dtype"] == "bf16" and (
+        c["kernel"] == "dualwave" and c["dims"] == (128, 128)
+        or c["kernel"] == "dedicated" and c["dims"] == (256, 256)
+    ):
+        A.compile_aot_config(c, "gfx950")
+"""
+
+_AOT_RUN = """
+import torch
+from mslk.attention.flydsl.hstu import cross_fwd
+dev = "cuda"
+off_q = torch.tensor([0, 100, 300], device=dev, dtype=torch.int32)
+off_kv = torch.tensor([0, 500, 700], device=dev, dtype=torch.int32)
+for d, max_q in ((128, 200), (256, 200), (256, 100)):
+    q = torch.rand(300, 2, d, device=dev, dtype=torch.bfloat16)
+    k = torch.rand(700, 2, d, device=dev, dtype=torch.bfloat16)
+    cross_fwd.cross_fwd(
+        q, max_seq_len=500, alpha=d**-0.5, k=k, v=k.clone(), seq_offsets=off_kv,
+        seq_offsets_q=off_q, max_q_len=max_q,
+    )
+torch.cuda.synchronize()
+"""
+
+
+@unittest.skipUnless(_flydsl_gpu(), "requires ROCm, gfx950 and FlyDSL")
+class CrossFwdAotTest(unittest.TestCase):
+    def test_aot_cache_serves_real_calls(self) -> None:
+        """Configs pre-compiled under COMPILE_ONLY with CPU placeholders serve
+        real forwards on dual-wave attention and on the dedicated kernel (both
+        query-length tile configs) with JIT disabled."""
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as cache:
+            env = dict(os.environ, FLYDSL_RUNTIME_CACHE_DIR=cache)
+            for name in (
+                "FLYDSL_RUNTIME_RUN_ONLY",
+                "FLYDSL_RUNTIME_ENABLE_CACHE",
+                "MSLK_HSTU_CROSS_FWD",
+                "MSLK_HSTU_CROSS_FWD_CONFIG",
+                "MSLK_HSTU_CROSS_FWD_DUALWAVE",
+                "MSLK_HSTU_CROSS_FWD_LAZY",
+                "MSLK_HSTU_CROSS_FWD_XCD_REMAP",
+            ):
+                env.pop(name, None)
+            subprocess.run(
+                [sys.executable, "-c", _AOT_COMPILE],
+                env=dict(env, COMPILE_ONLY="1"),
+                check=True,
+            )
+            subprocess.run(
+                [sys.executable, "-c", _AOT_RUN],
+                env=dict(env, FLYDSL_RUNTIME_RUN_ONLY="1"),
+                check=True,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
