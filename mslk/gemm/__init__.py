@@ -44,6 +44,7 @@ def _rowwise_impl(module: str, op: str, device_index: int) -> Callable[..., Any]
     return getattr(torch.ops.mslk, f"_{op}_ck")
 
 
+@functools.lru_cache(maxsize=None)
 def _rowwise_rocm(module: str, op: str) -> Callable[..., Any]:
     """Set MSLK_DISABLE_FLYDSL_ROWWISE=1 to route plain rowwise ops to CK."""
 
@@ -281,7 +282,26 @@ if torch.version.hip is not None:
     # The FP8 rowwise ops, preshuffled and plain, are bound to CK in C++ only
     # under private ``_<op>_ck`` names. Each public op is served by the named
     # FlyDSL module where it is opted into and supports the GPU the inputs are
-    # on, and by that CK op otherwise.
+    # on, and by that CK op otherwise. The plain ops are routed per shape
+    # between that choice (the routing's MSLK backend) and aiter; see
+    # mslk/gemm/dispatch/fp8_rowwise.py.
+    _ROUTED_ROWWISE_OPS = (
+        "f8f8bf16_rowwise",
+        "f8f8bf16_rowwise_out",
+        "f8f8f16_rowwise",
+        "f8f8bf16_rowwise_batched",
+    )
+
+    def _rowwise_routed(op: str) -> Callable[..., Any]:
+        def _impl(XQ: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            # Imported on first call, like the backends it chooses between.
+            from mslk.gemm.dispatch.fp8_rowwise import route
+
+            with torch.cuda.device(XQ.get_device()):
+                return route(op, XQ, *args, **kwargs)
+
+        return _impl
+
     for _module, _ops in (
         (
             "preshuffle_gemm",
@@ -305,7 +325,11 @@ if torch.version.hip is not None:
                     f"mslk::{_op}", "CUDA"
                 )
             ):
-                torch.library.impl(f"mslk::{_op}", "CUDA")(_rowwise_rocm(_module, _op))
+                torch.library.impl(f"mslk::{_op}", "CUDA")(
+                    _rowwise_routed(_op)
+                    if _op in _ROUTED_ROWWISE_OPS
+                    else _rowwise_rocm(_module, _op)
+                )
 
     if hasattr(torch.ops, "mslk") and hasattr(torch.ops.mslk, "f8f8bf16_blockwise"):
 
