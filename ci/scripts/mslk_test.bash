@@ -164,6 +164,7 @@ __configure_mslk_test_rocm () {
     ./attention/dispatch_test.py
     ./attention/fmha/flydsl_backward_graph_test.py
     ./attention/fmha/flydsl_backward_large_test.py
+    ./attention/fmha/flydsl_forward_short_query_test.py
     ./attention/hstu/aiter_backend_test.py
     ./attention/hstu/api_test.py
     ./attention/hstu/dispatch_test.py
