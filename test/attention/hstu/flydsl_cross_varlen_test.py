@@ -18,11 +18,12 @@ from unittest import mock
 
 import mslk.attention.hstu as hstu
 import torch
-from hstu_test_utils import lengths_to_offsets, make_cross_inputs
 from mslk.aiter.routing import force_backend, MSLK
 from mslk.attention.dispatch import hstu_cross
 from mslk.attention.flydsl.hstu import cross_fwd, cross_varlen
 from mslk.attention.hstu import _reference_backend, _torch_ref as ref
+
+from .hstu_test_utils import lengths_to_offsets, make_cross_inputs
 
 _CUDA = torch.device("cuda")
 
