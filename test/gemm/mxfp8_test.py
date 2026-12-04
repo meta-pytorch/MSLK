@@ -55,7 +55,7 @@ def generate_jagged_offs(E, M, multiple_of=16, dtype=torch.int32, device="cuda")
     return torch.tensor(selected_values, dtype=dtype, device=device)
 
 
-@skipUnlessGfxArch("gfx950")
+@skipUnlessGfxArch("gfx950", "gfx1250")
 @skipUnlessCudaCapability(10)
 class MXFP8Tests(unittest.TestCase):
     @classmethod
