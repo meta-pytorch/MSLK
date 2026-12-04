@@ -627,3 +627,64 @@ def test_softmax_d_past_4gib():
     for lo, hi in ((0, 4096), (T - 8192, T)):
         want = (dout[lo:hi].float() * out[lo:hi].float()).sum(-1).view(-1)
         torch.testing.assert_close(got[lo:hi], want, atol=1e-3, rtol=1e-4)
+
+
+_AOT_COMPILE = """
+from mslk.attention.flydsl.hstu import ragged_bwd_aot as A
+for c in A.AOT_CONFIGS:
+    if c["head_dim"] == 128 and not c["shared_kv"] and c["mask"] in (
+        (False, False, True, False),
+        (True, True, True, True),
+    ):
+        A.compile_aot_config(c, "gfx950")
+"""
+
+_AOT_RUN = """
+import math
+import torch
+from mslk.attention.flydsl.hstu.grouped_bwd import hstu_grouped_bwd
+from mslk.attention.flydsl.hstu.ragged_bwd import hstu_ragged_bwd
+dev = "cuda"
+q = torch.rand(400, 3, 128, device=dev, dtype=torch.bfloat16)
+off = torch.tensor([0, 150, 400], device=dev, dtype=torch.int32)
+nt = torch.tensor([2, 9], device=dev, dtype=torch.int32)
+alpha = 128**-0.5
+for softmax in (False, True):
+    grads = [torch.empty_like(q) for _ in range(3)]
+    M = torch.zeros(400, 3, device=dev) if softmax else None
+    hstu_ragged_bwd(
+        q, q, q, q, *grads, off, nt, None, 256, alpha, 0, "lower_triangular",
+        0, None, 0, num_softmax_heads=3 if softmax else 0, M=M,
+        Out=q if softmax else None,
+    )
+zeros = torch.zeros(1, dtype=torch.int64, device=dev)
+grads = [torch.empty_like(q) for _ in range(3)]
+hstu_grouped_bwd(
+    q, 2, q, q, q, *grads, off, off[::2].clone(), nt,
+    torch.tensor([256], device=dev), zeros, zeros, zeros, alpha,
+    "lower_triangular",
+)
+torch.cuda.synchronize()
+"""
+
+
+def test_aot_cache_serves_real_calls(tmp_path):
+    """Configs pre-compiled under COMPILE_ONLY with CPU placeholders serve
+    real ragged (SiLU and softmax) and grouped backwards with JIT disabled."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path))
+    env.pop("FLYDSL_RUNTIME_RUN_ONLY", None)
+    env.pop("FLYDSL_RUNTIME_ENABLE_CACHE", None)
+    subprocess.run(
+        [sys.executable, "-c", _AOT_COMPILE],
+        env=dict(env, COMPILE_ONLY="1"),
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-c", _AOT_RUN],
+        env=dict(env, FLYDSL_RUNTIME_RUN_ONLY="1"),
+        check=True,
+    )
