@@ -16,11 +16,12 @@ from typing import Any, Dict, Optional
 
 import mslk.attention.hstu as hstu
 import torch
-from hstu_test_utils import assert_hstu_close, make_cross_inputs, make_ragged_inputs
 from mslk.aiter.common import is_aiter_available
 from mslk.aiter.routing import device_key, force_backend, MSLK
 from mslk.attention.dispatch import hstu_cross, hstu_ragged
 from mslk.attention.hstu import _torch_ref as ref
+
+from .hstu_test_utils import assert_hstu_close, make_cross_inputs, make_ragged_inputs
 
 
 def _aiter_gpu() -> bool:
