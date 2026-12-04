@@ -243,3 +243,5 @@ class BwOp(BwOpCUDA):
         LocalAttentionFromBottomRightMask,
     )
     NAME = f"fa2B@{FLASH_VERSION}-mtia"
+    # aten's flash attention backward allocates dq/dk/dv itself
+    OPERATOR_PACKED = None
