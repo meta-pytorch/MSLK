@@ -102,6 +102,8 @@ class HstuDispatchTest(unittest.TestCase):
     def setUp(self) -> None:
         if not is_aiter_available():
             self.skipTest("requires the pinned aiter")
+        if not all(common.is_aiter_enabled(m.OP) for m in (hstu_ragged, hstu_cross)):
+            self.skipTest("aiter is switched off for the HSTU ops")
 
     def _spied(self, module: Any, call: Callable[[Row], None], row: Row) -> Dict:
         spies = {}
