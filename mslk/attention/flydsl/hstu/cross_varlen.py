@@ -235,7 +235,7 @@ def cross_bwd(
         None,  # attn_bias
         False,  # needs_dbias
         -1,  # window_left
-        None,  # dropout_mask
+        None,  # dropout_seed
         0.0,  # dropout_p
         max_q_len,
         max_seq_len,

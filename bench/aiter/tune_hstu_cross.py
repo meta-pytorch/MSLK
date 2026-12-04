@@ -16,14 +16,14 @@ The forward and backward route separately, so each is tuned on its own.
 
 Inputs: up to ``BATCH`` sequences per shape (fewer when K, V or Q would exceed
 ``MAX_ELEMENTS``), lengths in ``[max / 2, max]``, softmax heads. The batch is
-production-sized because it decides the winner: at a few sequences aiter's
+large because it decides the winner: at a few sequences aiter's
 forward is faster at every KV length, at hundreds MSLK's is faster at short KV.
 
 Correctness is checked on the first ``CHECK_SEQS`` sequences (fewer when their
 reference would exceed ``MAX_SCORES`` scores), against the pure-PyTorch
 reference in fp32. Sequences are independent, so their outputs and gradients
 are exact references for the full call. Each output must be within
-``MAX_REL_L2`` relative L2 error (as the T4 harness checks), and every element
+``MAX_REL_L2`` relative L2 error, and every element
 within ``ELEMENT_TOL`` of the output's largest magnitude (``M_TOL`` for ``M``),
 which catches localized errors without failing a flash kernel on single
 elements rounded through bf16. ``M`` must also be ``-inf`` exactly on the query
@@ -62,7 +62,7 @@ TABLES = REPO / "mslk" / "attention" / "dispatch" / "tables"
 DIRECTION_ENV = "MSLK_TUNE_HSTU_CROSS_DIRECTION"
 DIRECTIONS = ("fwd", "bwd")
 
-#: Sequences per timed shape (the low end of production batches).
+#: Sequences per timed shape (a large batch: it decides the winner).
 BATCH: int = 512
 #: Elements of K, V or Q per shape that the batch is capped to.
 MAX_ELEMENTS: int = 1 << 32
