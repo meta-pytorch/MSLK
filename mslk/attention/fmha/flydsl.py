@@ -456,6 +456,7 @@ class FwOp(AttentionFwOpBase):
         cls, inp: Inputs, needs_gradient: bool
     ) -> Tuple[torch.Tensor, Optional[Context]]:
         from mslk.attention.flydsl import flydsl_flash_attn_func
+        from mslk.attention.flydsl.flash_attn_interface import short_q_kv_splits
 
         bias = inp.attn_bias
         causal = isinstance(bias, _CAUSAL_BIAS_TYPES)
@@ -658,10 +659,21 @@ class FwOp(AttentionFwOpBase):
         else:
             Mq = inp.query.shape[1]
             Mkv = inp.key.shape[1]
-            if Mq != Mkv:
-                # Dense cross-attention: the dense kernel does not support
-                # Mq != Mkv, so route through the varlen path with synthetic
-                # per-batch cu_seqlens.
+            if Mq != Mkv and not (
+                bias is None
+                and inp.p == 0.0
+                and short_q_kv_splits(
+                    inp.query.shape[0],
+                    inp.query.shape[2],
+                    Mq,
+                    Mkv,
+                    Dqk_pad,
+                    inp.query.device,
+                )
+                > 1
+            ):
+                # Dense cross-attention runs on the varlen path with synthetic
+                # per-batch cu_seqlens, except where the dense kernel splits KV.
                 B = inp.query.shape[0]
                 device = inp.query.device
                 q, k, v = _flatten_qkv()
