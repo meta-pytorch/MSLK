@@ -44,6 +44,17 @@ def _rowwise_impl(module: str, op: str, device_index: int) -> Callable[..., Any]
     return getattr(torch.ops.mslk, f"_{op}_ck")
 
 
+# Ops served per call by mslk/gemm/dispatch/<op>.py, which chooses between
+# MSLK's kernel (_rowwise_impl) and aiter.
+_ROUTED_ROWWISE_OPS = ("f8f8bf16_rowwise_preshuffle", "f8f8f16_rowwise_preshuffle")
+
+
+@functools.lru_cache(maxsize=None)
+def _rowwise_routing(op: str) -> Callable[..., Any]:
+    # Imported on first call, like the backends it chooses between.
+    return importlib.import_module(f"mslk.gemm.dispatch.{op}").ROUTING
+
+
 def _rowwise_rocm(module: str, op: str) -> Callable[..., Any]:
     """Set MSLK_DISABLE_FLYDSL_ROWWISE=1 to route plain rowwise ops to CK."""
 
@@ -57,6 +68,8 @@ def _rowwise_rocm(module: str, op: str) -> Callable[..., Any]:
                 )
             ):
                 return getattr(torch.ops.mslk, f"_{op}_ck")(XQ, *args, **kwargs)
+            if op in _ROUTED_ROWWISE_OPS:
+                return _rowwise_routing(op)(XQ, *args, **kwargs)
             return _rowwise_impl(module, op, device_index)(XQ, *args, **kwargs)
 
     return _impl
