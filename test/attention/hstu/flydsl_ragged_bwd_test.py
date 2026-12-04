@@ -434,6 +434,39 @@ def test_softmax_heads_dqk_ne_dv(dim, hidden, options):
     _check_softmax(inputs, **options)
 
 
+@pytest.mark.parametrize(
+    "dim,hidden,options,split",
+    [
+        (64, 128, {}, True),
+        (64, 64, {"max_attn_len": 300, "full_attn_size": 30}, True),
+        (128, 128, {"max_attn_len": 16, "full_attn_size": 40}, True),
+        (128, 128, {"max_attn_len": 16}, False),
+        (64, 128, {"max_attn_len": 16, "full_attn_size": 40}, False),
+    ],
+)
+def test_softmax_split_dq_paths(dim, hidden, options, split):
+    from mslk.attention.flydsl.hstu.ragged_bwd import split_dq
+
+    compute_dim = next(d for d in (32, 64, 128, 256) if d >= max(dim, hidden))
+    assert (
+        split_dq(
+            compute_dim,
+            dim,
+            hidden,
+            400,
+            options.get("max_attn_len", 0),
+            options.get("full_attn_size", 0),
+            softmax=True,
+        )
+        == split
+    )
+    inputs = make_ragged_inputs(
+        3, 400, 2, dim, hidden, 0.4, device=_CUDA, seed=13, max_targets=10
+    )
+    inputs["alpha"] = dim**-0.5
+    _check_softmax(inputs, **options)
+
+
 def test_softmax_short_and_empty_sequences():
     lengths = torch.tensor([0, 1, 2, 127, 300, 0, 64])
     total = int(lengths.sum())
