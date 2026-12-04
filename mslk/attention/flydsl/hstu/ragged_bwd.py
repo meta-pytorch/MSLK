@@ -11,7 +11,7 @@ on the HSTU mode of :mod:`mslk.attention.flydsl.fmha_bwd_mfma_gfx950`."""
 
 import functools
 import math
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -143,8 +143,6 @@ def hstu_ragged_bwd(
     """``mslk::hstu_ragged_bwd``: writes dq, dk and dv in place (with
     ``shared_kv``, dK + dV into dk). Softmax heads need the forward's ``M``
     and ``Out``. Every sequence must be at most ``N`` tokens."""
-    from mslk.attention.flydsl.fmha_bwd_mfma_gfx950 import gfx950_tile_defaults
-
     if shared_kv:
         v = k
     arch = _arch()
@@ -162,26 +160,17 @@ def hstu_ragged_bwd(
         return
 
     dim = next(d for d in _DIMS if d >= max(dim_qk, dim_v))
-    block_m, block_n = gfx950_tile_defaults(dim, N, arch)
-    if dim == 256:
-        # 32x128 (the short-sequence default) spills; long sequences use 16x64.
-        block_m, block_n = 16, 64
-    if dim == 64 and N <= 1024:
-        block_m, block_n = 32, 64
-    if dim >= 64 and 0 < max_attn_len <= _SMALL_WINDOW:
-        block_m, block_n = 32, 64
-    split = split_dq(
+    block_m, block_n, split = ragged_tiles(
         dim,
         dim_qk,
         dim_v,
         N,
         max_attn_len,
         full_attn_size,
-        lower=invalid_attn_mask_type == "lower_triangular",
-        softmax=num_softmax_heads > 0,
+        invalid_attn_mask_type == "lower_triangular",
+        num_softmax_heads > 0,
+        arch,
     )
-    if split and dim == 128:
-        block_m, block_n = 32, 192
     spec = MaskSpec.from_args(
         invalid_attn_mask_type,
         max_attn_len,
@@ -281,6 +270,44 @@ def hstu_ragged_bwd(
         shared_kv,
         dq_fn,
     )
+
+
+def ragged_tiles(
+    dim: int,
+    dim_qk: int,
+    dim_v: int,
+    N: int,
+    max_attn_len: int,
+    full_attn_size: int,
+    lower: bool,
+    softmax: bool,
+    arch: str,
+) -> Tuple[int, int, bool]:
+    """(block_m, block_n, split dQ) of a ragged backward at compute head dim
+    ``dim`` and max sequence length ``N``."""
+    from mslk.attention.flydsl.fmha_bwd_mfma_gfx950 import gfx950_tile_defaults
+
+    block_m, block_n = gfx950_tile_defaults(dim, N, arch)
+    if dim == 256:
+        # 32x128 (the short-sequence default) spills; long sequences use 16x64.
+        block_m, block_n = 16, 64
+    if dim == 64 and N <= 1024:
+        block_m, block_n = 32, 64
+    if dim >= 64 and 0 < max_attn_len <= _SMALL_WINDOW:
+        block_m, block_n = 32, 64
+    split = split_dq(
+        dim,
+        dim_qk,
+        dim_v,
+        N,
+        max_attn_len,
+        full_attn_size,
+        lower=lower,
+        softmax=softmax,
+    )
+    if split and dim == 128:
+        block_m, block_n = 32, 192
+    return block_m, block_n, split
 
 
 def split_dq(

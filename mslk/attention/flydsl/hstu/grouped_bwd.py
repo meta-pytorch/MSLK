@@ -11,7 +11,7 @@ gfx950: :mod:`.ragged_bwd` with per-group settings kept on the device (no host
 sync, CUDA-graph capturable)."""
 
 import functools
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -102,6 +102,22 @@ def _row_scale(
     return per_token.expand(num_heads, num_tokens).contiguous().view(-1, 1)
 
 
+def grouped_tiles(
+    dim: int, dim_qk: int, dim_v: int, mean_len: int, arch: str
+) -> Tuple[int, int, bool]:
+    """(block_m, block_n, split dQ) of a grouped backward at compute head dim
+    ``dim`` and mean sequence length ``mean_len``."""
+    from mslk.attention.flydsl.fmha_bwd_mfma_gfx950 import gfx950_tile_defaults
+
+    block_m, block_n = gfx950_tile_defaults(dim, mean_len, arch)
+    if dim == 64:
+        block_m, block_n = 32, 64
+    elif dim == 256:
+        # 32x128 (the short-sequence default) spills; long sequences use 16x64.
+        block_m, block_n = 16, 64
+    return block_m, block_n, split_dq(dim, dim_qk, dim_v, mean_len, grouped=True)
+
+
 def hstu_grouped_bwd(
     dout: torch.Tensor,
     Z: int,
@@ -127,8 +143,6 @@ def hstu_grouped_bwd(
     """``mslk::hstu_grouped_bwd``: writes dq, dk and dv in place (with
     ``shared_kv``, dK + dV into dk); ``Out`` is unused. Every sequence of
     group g must be at most ``max_seq_len_tensor[g]`` tokens."""
-    from mslk.attention.flydsl.fmha_bwd_mfma_gfx950 import gfx950_tile_defaults
-
     if invalid_attn_mask_type not in MASK_TYPES:
         raise ValueError(f"unknown mask type {invalid_attn_mask_type!r}")
     if shared_kv:
@@ -149,12 +163,9 @@ def hstu_grouped_bwd(
 
     dim = next(d for d in _DIMS if d >= max(dim_qk, dim_v))
     # Mean sequence length: per-group lengths stay on the device.
-    block_m, block_n = gfx950_tile_defaults(dim, num_tokens // num_seqs, arch)
-    if dim == 64:
-        block_m, block_n = 32, 64
-    elif dim == 256:
-        # 32x128 (the short-sequence default) spills; long sequences use 16x64.
-        block_m, block_n = 16, 64
+    block_m, block_n, split = grouped_tiles(
+        dim, dim_qk, dim_v, num_tokens // num_seqs, arch
+    )
     lower = invalid_attn_mask_type == LOWER
     spec = MaskSpec(
         invalid_attn_mask_type,
@@ -192,7 +203,7 @@ def hstu_grouped_bwd(
         Z, seq_offsets, max_seq_len_tensor, attn_scale_tensor, num_tokens, num_heads
     )
     dq_fn = None
-    if split_dq(dim, dim_qk, dim_v, num_tokens // num_seqs, grouped=True):
+    if split:
         from .ragged_bwd_dq import BLOCK_M as DQ_BLOCK_M, dq_runner
 
         dq_meta = grouped_bwd_metadata(
