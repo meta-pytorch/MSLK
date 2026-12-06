@@ -6,7 +6,24 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <ATen/cuda/Atomic.cuh>
+
 #include "fp8_rowwise_common.h"
+
+#if CK_USE_LLVM_BUILTIN_BF16
+namespace ck {
+// CK's scalar-store split-K instantiation lacks a builtin-BF16 atomic_add.
+// Reuse PyTorch's BF16 atomic, which also preserves the neighboring halfword.
+template <>
+__device__ bhalf_t atomic_add<bhalf_t>(bhalf_t* dst, const bhalf_t& value) {
+  at::BFloat16 increment;
+  increment.x = bit_cast<uint16_t>(value);
+  const auto previous =
+      gpuAtomicAdd(reinterpret_cast<at::BFloat16*>(dst), increment);
+  return bit_cast<bhalf_t>(previous.x);
+}
+} // namespace ck
+#endif
 
 at::Tensor
 fp8fp8bf16_rowwise_64x16x16x256_16x16_1x1_16x4x1_16x4x1_1x4x1x16_4x4x1_1x1_intrawave_v1(

@@ -18,7 +18,17 @@ from typing import Any, List, Optional, Sequence, Tuple, Type, TypeVar
 import torch
 from torch._utils_internal import justknobs_check
 
-from . import attn_bias, ck, cutlass, flash, flash3, flash_mtia, flydsl, triton_splitk
+from . import (
+    attn_bias,
+    ck,
+    ck_tile,
+    cutlass,
+    flash,
+    flash3,
+    flash_mtia,
+    flydsl,
+    triton_splitk,
+)
 from .common import AttentionBwOpBase, AttentionFwOpBase, Inputs
 
 T = TypeVar("T", Type[AttentionFwOpBase], Type[AttentionBwOpBase])
@@ -214,6 +224,7 @@ def _dispatch_fw_priority_list(
     else:
         priority_list_ops = deque(
             [
+                ck_tile.FwOp,
                 ck.FwOp,
                 flydsl.FwOp,
             ]
@@ -295,6 +306,7 @@ def _dispatch_bw(
         # Order is a preference: ck.BwOp declines archs it has no device image
         # for (SUPPORTED_GFX_ARCHS), which is when flydsl.BwOp is reached.
         priority_list_ops: List[Type[AttentionBwOpBase]] = [
+            ck_tile.BwOp,
             ck.BwOp,
             flydsl.BwOp,
         ]

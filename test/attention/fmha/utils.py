@@ -470,8 +470,11 @@ def add_q_fp8_to_inputs(
 
 
 compute_capability = (0, 0)
+gfx_arch = None
 if torch.cuda.is_available():
     compute_capability = torch.cuda.get_device_capability("cuda")
+    if torch.version.hip:
+        gfx_arch = torch.cuda.get_device_properties("cuda").gcnArchName.split(":")[0]
 sm75_or_better_only = wrong_hardware(
     # pyrefly: ignore [unsupported-operation]
     torch.version.cuda is not None and compute_capability < (7, 5),
@@ -535,6 +538,11 @@ def _filter_unsupported_ops(ops: Sequence[T]) -> List[T]:
                     (max_cap := op.CUDA_MAXIMUM_COMPUTE_CAPABILITY) is None
                     or max_cap >= compute_capability
                 )
+                and (
+                    gfx_arch is None
+                    or (archs := op.get_supported_gfx_archs()) is None
+                    or gfx_arch in archs
+                )
             )
         )
         and op.is_available()
@@ -549,3 +557,26 @@ def nanify_oob_seqlen(x: torch.Tensor) -> torch.Tensor:
     pad[-3] = align_to - (x.shape[1] % align_to)
     x_pad = torch.nn.functional.pad(x, pad, value=math.nan)
     return x_pad[:, : x.shape[1]]
+
+
+@pytest.fixture(params=[False, True], ids=["default", "deterministic"])
+def deterministic_mode(request):
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(request.param)
+    try:
+        yield request.param
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
+@pytest.fixture
+def ck_tile_ops():
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires ROCm gfx1250")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250":
+        pytest.skip("requires gfx1250")
+    assert fmha.ck_tile.FwOp.is_available()
+    assert fmha.ck_tile.BwOp.is_available()
+
+    return fmha.ck_tile.FwOp, fmha.ck_tile.BwOp

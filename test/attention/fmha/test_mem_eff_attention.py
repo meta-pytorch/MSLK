@@ -42,10 +42,12 @@ from .utils import (
     _filter_unsupported_ops,
     add_q_fp8_to_inputs,
     assert_allclose,
+    ck_tile_ops,  # noqa: F401
     compute_capability,
     construct_fp8_attention_inputs,
     cuda_only,
     cuda_or_mtia_only,
+    deterministic_mode,  # noqa: F401
     disable_on_mtia,
     disable_on_rocm,
     disable_tf32,
@@ -157,8 +159,8 @@ def test_logsumexp(opFW_device_dtype_biasT_B_Mq_Mkv_H_K_Kv):
     if op is fmha.cutlass.FwOp:
         # CUTLASS kernel pads the last dimension of LSE to 32
         lse = lse[:, :, : ref_lse.shape[2]]
-    if op in (fmha.ck.FwOp, fmha.flydsl.FwOp):
-        # MFMA kernels: large LSE * reduced-precision accumulation needs an rtol too.
+    if op in (fmha.ck.FwOp, fmha.ck_tile.FwOp, fmha.flydsl.FwOp):
+        # Large LSE values need a relative tolerance for accumulated rounding error.
         if op is fmha.flydsl.FwOp and kv_len >= 256:
             # At scale=3, the actual KV length >= 256 hits the f16/bf16 LSE floor
             # (see test_forward). Expect ONLY the numerical comparison to fail;
@@ -2655,3 +2657,90 @@ def test_block_diagonal_bias_nan():
         op=None,
     )
     assert not torch.isnan(y).any()
+
+
+def test_ck_tile_capability_guards(ck_tile_ops):
+    q = torch.randn(1, 64, 2, 64, device="cuda", dtype=torch.float16)
+    for cls in (fmha.ck_tile.FwOp, fmha.ck_tile.BwOp):
+        assert cls.not_supported_reasons(fmha.Inputs(q, q, q, p=0.1))
+        assert cls.not_supported_reasons(
+            fmha.Inputs(
+                q, q, q, torch.zeros(1, 2, 64, 64, device="cuda", dtype=q.dtype)
+            )
+        )
+        assert cls.not_supported_reasons(fmha.Inputs(q, q, q, scale=0.0))
+    with pytest.raises(RuntimeError, match="positive finite scale"):
+        fmha.ck_tile.FwOp.OPERATOR(q, q, q, None, None, -1, -1, 0, 0, 0.0)
+
+
+def test_ck_tile_meta(ck_tile_ops):
+    q = torch.empty(2, 73, 2, 128, device="meta", dtype=torch.float16)
+    k = torch.empty(2, 109, 2, 128, device="meta", dtype=q.dtype)
+    out, lse = fmha.ck_tile.FwOp.OPERATOR(q, k, k, None, None, -1, -1, 0, 0, 0.125)
+    assert out.shape == q.shape
+    assert lse.shape == (2, 2, 73) and lse.dtype == torch.float32
+    dq, dk, dv = fmha.ck_tile.BwOp.OPERATOR(
+        q, q, k, k, out, lse, None, None, -1, -1, 0, 0, 0.125
+    )
+    assert dq.shape == q.shape and dk.shape == dv.shape == k.shape
+
+
+@pytest.mark.parametrize("shape", [(2, 2**20, 256, 8), (2, 1, 2**28, 8)])
+def test_ck_tile_forward_output_stride_overflow(ck_tile_ops, shape):
+    q = torch.empty(2, 1, 1, 8, device="cuda", dtype=torch.float16).expand(shape)
+    k = q[:, :1]
+    with pytest.raises(RuntimeError, match="CK Tile output strides must fit int32"):
+        ck_tile_ops[0].OPERATOR(q, k, k, None, None, -1, -1, 0, 0, 0.125)
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_ck_tile_backward_gqa_stride_overflow(ck_tile_ops, group):
+    batch = 1 if group else 2
+    kv_len = 2**21 + 1
+    q = torch.empty(batch, 1, 8, 128, device="cuda", dtype=torch.float16)
+    k = torch.empty(batch, 1, 1, 128, device="cuda", dtype=q.dtype).expand(
+        batch, kv_len, 1, 128
+    )
+    lse = torch.empty(batch, 8, 1, device="cuda", dtype=torch.float32)
+    sq = torch.tensor([0, 1], device="cuda", dtype=torch.int32) if group else None
+    sk = torch.tensor([0, kv_len], device="cuda", dtype=torch.int32) if group else None
+    reason = "per-head span" if group else "output strides"
+    with pytest.raises(RuntimeError, match=f"CK Tile {reason} must fit int32"):
+        ck_tile_ops[1].OPERATOR(q, q, k, k, q, lse, sq, sk, 1, kv_len, 0, 0, 0.125)
+
+
+def test_ck_tile_nondefault_stream_and_graph(ck_tile_ops, deterministic_mode):
+    q, k, v = [
+        torch.randn(1, 128, 2, 64, device="cuda", dtype=torch.float16) for _ in range(3)
+    ]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            out, ctx = fmha.ck_tile.FwOp.apply(fmha.Inputs(q, k, v), True)
+            fmha.ck_tile.BwOp.apply(ctx, fmha.Inputs(q, k, v), q)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out, ctx = fmha.ck_tile.FwOp.apply(fmha.Inputs(q, k, v), True)
+            grads = fmha.ck_tile.BwOp.apply(ctx, fmha.Inputs(q, k, v), q)
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    expected, ctx = fmha.ck_tile.FwOp.apply(fmha.Inputs(q, k, v), True)
+    expected_grads = fmha.ck_tile.BwOp.apply(ctx, fmha.Inputs(q, k, v), q)
+    torch.testing.assert_close(out, expected)
+    for name in ("dq", "dk", "dv"):
+        torch.testing.assert_close(
+            getattr(grads, name), getattr(expected_grads, name), atol=0.008, rtol=0.008
+        )
+    if torch.are_deterministic_algorithms_enabled():
+        saved = [getattr(grads, name).clone() for name in ("dq", "dk", "dv")]
+        for _ in range(4):
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+            for name, expected_grad in zip(("dq", "dk", "dv"), saved):
+                assert torch.equal(
+                    getattr(grads, name).view(torch.int16),
+                    expected_grad.view(torch.int16),
+                )
