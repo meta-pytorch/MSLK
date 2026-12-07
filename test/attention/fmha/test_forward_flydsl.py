@@ -12,6 +12,7 @@ decline / xfail policy.
 """
 
 import math
+import types
 
 import pytest
 import torch
@@ -99,11 +100,12 @@ def _scaled(x: torch.Tensor, descale: float = 1.0):
 
 
 def _fp32_attention(q, k, v, causal):
-    """[B, M, H, K] fp32 attention with the default 1/sqrt(K) scale."""
+    """[B, M, H, K] fp32 attention, default 1/sqrt(K) scale, bottom-right causal."""
     s = torch.einsum("bqhd,bkhd->bhqk", q, k) / math.sqrt(q.shape[-1])
     if causal:
-        M = q.shape[1]
-        keep = torch.ones(M, M, device=q.device, dtype=torch.bool).tril()
+        Mq, Mkv = q.shape[1], k.shape[1]
+        rows = torch.arange(Mq, device=q.device)[:, None] + (Mkv - Mq)
+        keep = torch.arange(Mkv, device=q.device)[None, :] <= rows
         s = s.masked_fill(~keep, float("-inf"))
     return torch.einsum("bhqk,bkhd->bqhd", s.softmax(-1), v)
 
@@ -112,26 +114,37 @@ def _fp32_attention(q, k, v, causal):
 @pytest.mark.parametrize("distinct", [False, True], ids=["unit", "distinct"])
 @pytest.mark.parametrize("fmt", ["BMHK", "BMGHK"])
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
-def test_forward_flydsl_fp8(causal, fmt, distinct):
+# Lengths off the tile grid; Mq != Mkv runs the dense kernel, not varlen.
+@pytest.mark.parametrize("Mq, Mkv", [(200, 200), (1, 513), (64, 300), (300, 64)])
+def test_forward_flydsl_fp8(Mq, Mkv, causal, fmt, distinct):
     _require_fp8_kernel()
+    if causal and Mq > Mkv:
+        pytest.skip("bottom-right causal leaves rows fully masked when Mq > Mkv")
     torch.manual_seed(0)
-    # M = 200 is not a multiple of any tile size.
-    B, M, K = 2, 200, 128
+    B, K = 2, 128
     if fmt == "BMGHK":
         # GQA: K/V broadcast over the 4 query heads of each of 2 groups.
-        q = torch.randn(B, M, 2, 4, K, device="cuda")
+        q = torch.randn(B, Mq, 2, 4, K, device="cuda")
         k, v = (
-            torch.randn(B, M, 2, 1, K, device="cuda").expand(-1, -1, -1, 4, -1)
+            torch.randn(B, Mkv, 2, 1, K, device="cuda").expand(-1, -1, -1, 4, -1)
             for _ in range(2)
         )
     else:
-        q, k, v = (torch.randn(B, M, 8, K, device="cuda") for _ in range(3))
+        q = torch.randn(B, Mq, 8, K, device="cuda")
+        k, v = (torch.randn(B, Mkv, 8, K, device="cuda") for _ in range(2))
     # Distinct descales so a swapped or dropped one shows up in the result.
     scales = (0.5, 0.25, 2.0) if distinct else (1.0, 1.0, 1.0)
     q8, k8, v8 = (x.div(s).to(_FP8) for x, s in zip((q, k, v), scales))
     deq = [x.float() * s for x, s in zip((q8, k8, v8), scales)]
     q8, k8, v8 = (_scaled(x, s) for x, s in zip((q8, k8, v8), scales))
-    bias = fmha.attn_bias.LowerTriangularMask() if causal else None
+    # Top-left and bottom-right agree only when Mq == Mkv; the kernel is the latter.
+    bias = None
+    if causal:
+        bias = (
+            fmha.attn_bias.LowerTriangularMask()
+            if Mq == Mkv
+            else fmha.attn_bias.LowerTriangularFromBottomRightMask()
+        )
 
     # No op given: dispatch must find the fp8 route on its own.
     assert _dispatch_fw(fmha.Inputs(q8, k8, v8, attn_bias=bias), False) is flydsl.FwOp
@@ -147,7 +160,7 @@ def test_forward_flydsl_fp8(causal, fmt, distinct):
 
 
 @rocm_only
-def test_forward_flydsl_fp8_declines():
+def test_forward_flydsl_fp8_declines(monkeypatch):
     _require_fp8_kernel()
     x = torch.randn(2, 64, 4, 128, device="cuda").to(_FP8)
     q = _scaled(x)
@@ -162,7 +175,13 @@ def test_forward_flydsl_fp8_declines():
     assert _dispatch_fw(fmha.Inputs(x, x, x), False) is fmha.triton_splitk.FwOp
     q64 = _scaled(x[..., :64].contiguous())
     assert "head_dim=128 only" in reasons(q64, q64, q64)
-    assert "Mq == Mkv" in reasons(_scaled(x[:, :32]), q, q)
+    # Mq != Mkv runs dense, but the kernel's causal mask is bottom-right only.
+    q32 = _scaled(x[:, :32])
+    assert reasons(q32, q, q) == ""
+    bottom_right = fmha.attn_bias.LowerTriangularFromBottomRightMask()
+    assert reasons(q32, q, q, attn_bias=bottom_right) == ""
+    top_left = fmha.attn_bias.LowerTriangularMask()
+    assert "bottom-right only" in reasons(q32, q, q, attn_bias=top_left)
     assert "scale 1/sqrt" in reasons(q, q, q, scale=0.1)
     assert "dropout" in reasons(q, q, q, p=0.1)
     assert "partial" in reasons(q, q, q, is_partial=True)
@@ -173,7 +192,26 @@ def test_forward_flydsl_fp8_declines():
         x, torch.ones(2, 4, device="cuda"), torch.bfloat16
     )
     assert "per-tensor descale" in reasons(per_head, q, q)
+    # Descales are used as is, like flydsl_flash_attn_func requires.
+    for scale in (torch.ones(1), torch.ones(1, device="cuda", dtype=torch.half)):
+        bad = pack_fp8_tensorwise_per_head(x, scale, torch.bfloat16)
+        assert "descale must be float32" in reasons(bad, q, q)
     assert "inference-only" in reasons(x.clone().requires_grad_(), q, q)
+    # The arch is read from the query's device, as flydsl_flash_attn_func does;
+    # with several GPUs the last one is not the current device.
+    last = torch.device("cuda", torch.cuda.device_count() - 1)
+    q_last = _scaled(x.to(last))
+    asked = []
+
+    def fake_props(device):
+        asked.append(torch.device(device))
+        return types.SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
+    inp = fmha.Inputs(q_last, q_last, q_last)
+    assert "requires gfx950" in "\n".join(flydsl._fp8_reasons(inp))
+    assert asked == [last]
+    monkeypatch.undo()
     # Callers that ask for a context outright must fail loudly: there is no LSE.
     with pytest.raises(NotImplementedError, match="inference-only"):
         flydsl.FwOp.apply(fmha.Inputs(q, q, q), needs_gradient=True)
