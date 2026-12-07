@@ -1485,9 +1485,7 @@ def _flydsl_bwd(
             dK_out, dV_out = _as_i16(dK), _as_i16(dV)
         else:
             # Dense MHA: the kernel stores every dV/dK element, so skip the fill.
-            dkv_alloc = (
-                torch.empty if not varlen and heads_per_kv == 1 else torch.zeros
-            )
+            dkv_alloc = torch.empty if not varlen and heads_per_kv == 1 else torch.zeros
             dV_out = dkv_alloc(alloc_n * H, D, device=device, dtype=torch.float32)
             dK_out = dkv_alloc(alloc_n * H, D, device=device, dtype=torch.float32)
         args_gfx950 = (
