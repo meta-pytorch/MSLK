@@ -208,7 +208,8 @@ def _is_flydsl_dropout_seed(rng_state: Any, device: torch.device) -> bool:
     )
 
 
-# The fp8 kernel is dense self-attention, so top-left == bottom-right causal.
+# The fp8 kernel is dense and its causal mask is bottom-right aligned, which
+# LowerTriangularMask (top-left) matches only when Mq == Mkv.
 _FP8_BIAS_TYPES = (
     type(None),
     LowerTriangularMask,
@@ -220,7 +221,10 @@ def _fp8_reasons(d: Inputs) -> List[str]:
     """Why the dense gfx950 fp8 kernel cannot serve `d`. Mirrors the fp8 guards
     in flydsl_flash_attn_func, so these decline instead of raising in apply."""
     reasons = []
-    if not is_gfx950():
+    # The query's device, as flydsl_flash_attn_func checks (not the current one).
+    if d.query.device.type != "cuda" or "gfx950" not in getattr(
+        torch.cuda.get_device_properties(d.query.device), "gcnArchName", ""
+    ):
         reasons.append("fp8 requires gfx950")
     if d.query.shape[-1] != 128 or d.value.shape[-1] != 128:
         reasons.append("fp8 supports head_dim=128 only")
@@ -229,8 +233,8 @@ def _fp8_reasons(d: Inputs) -> List[str]:
             "fp8 is dense only (no varlen, padded/gappy/paged KV, sliding window "
             "or tensor bias)"
         )
-    if d.query.shape[1] != d.key.shape[1]:
-        reasons.append("fp8 requires Mq == Mkv")
+    if type(d.attn_bias) is LowerTriangularMask and d.query.shape[1] != d.key.shape[1]:
+        reasons.append("fp8 causal with Mq != Mkv is bottom-right only")
     if d.scale is not None:
         reasons.append("fp8 hardcodes scale 1/sqrt(head_dim)")
     if d.p != 0.0:
@@ -247,6 +251,9 @@ def _fp8_reasons(d: Inputs) -> List[str]:
                 f"fp8 {name} needs a single per-tensor descale, "
                 f"got {t.scale.numel()} values"
             )
+        elif t.scale.dtype != torch.float32 or t.scale.device != d.query.device:
+            # Used as is: converting would copy every call and break capture.
+            reasons.append(f"fp8 {name} descale must be float32 on {d.query.device}")
     return reasons
 
 
@@ -259,7 +266,7 @@ def _unpack_fp8(inp: Inputs) -> Tuple[Inputs, Tuple[torch.Tensor, ...]]:
             raise ValueError("fp8 Q/K/V must be ScaledTensors carrying descales")
         t, scale = t.unpack()
         tensors.append(t)
-        descales.append(scale.reshape(1).to(device=t.device, dtype=torch.float32))
+        descales.append(scale.reshape(1))
     q, k, v = tensors
     return dataclasses.replace(inp, query=q, key=k, value=v), tuple(descales)
 
@@ -749,7 +756,9 @@ class FwOp(AttentionFwOpBase):
         else:
             Mq = inp.query.shape[1]
             Mkv = inp.key.shape[1]
-            if Mq != Mkv:
+            # The fp8 kernel takes Mq != Mkv densely (bottom-right causal) and
+            # has no varlen path.
+            if Mq != Mkv and fp8_descales is None:
                 # Dense cross-attention: the dense kernel does not support
                 # Mq != Mkv, so route through the varlen path with synthetic
                 # per-batch cu_seqlens.
