@@ -235,6 +235,8 @@ def _fp8_reasons(d: Inputs) -> List[str]:
         )
     if type(d.attn_bias) is LowerTriangularMask and d.query.shape[1] != d.key.shape[1]:
         reasons.append("fp8 causal with Mq != Mkv is bottom-right only")
+    if d.output_dtype is not None:
+        reasons.append("fp8 output is always bf16")
     if d.scale is not None:
         reasons.append("fp8 hardcodes scale 1/sqrt(head_dim)")
     if d.p != 0.0:
