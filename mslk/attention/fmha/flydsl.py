@@ -47,6 +47,7 @@ negative-path test in `test_backward.py`):
   Revisit if a backward caller for paged/gappy attention appears.
 """
 
+import dataclasses
 import importlib.util
 import math
 from typing import Any, Iterable, List, Mapping, Optional, Set, Tuple
@@ -72,7 +73,14 @@ from .attn_bias import (
     PagedBlockDiagonalGappyKeysMask,
     PagedBlockDiagonalPaddedKeysMask,
 )
-from .common import AttentionBwOpBase, AttentionFwOpBase, Context, Gradients, Inputs
+from .common import (
+    AttentionBwOpBase,
+    AttentionFwOpBase,
+    Context,
+    Gradients,
+    Inputs,
+    ScaledTensor,
+)
 from .utils.op_common import get_operator, register_operator
 
 # ============================ Forward op (flydslF) ============================
@@ -82,6 +90,11 @@ from .utils.op_common import get_operator, register_operator
 # tensor bias, sliding-window, varlen, padded/gappy keys, paged KV, all 18
 # attn_bias types, BMHK and BMGHK. Gradients dispatch to the native BwOp below
 # (or ck.BwOp).
+#
+# fp8 (e4m3fn) Q/K/V reach the kernel's dense gfx950 fp8 route, which is far
+# narrower (see _fp8_reasons): inference only, bf16 output, as flash3.FwOp. A
+# ScaledTensor (pack_fp8_tensorwise_per_head) carries the descale; it must be a
+# single per-tensor value. A plain fp8 tensor runs with descale 1.
 
 # Causal mask types (LowerTriangularMaskWithTensorBias is causal + tensor bias).
 _CAUSAL_BIAS_TYPES = (
@@ -194,6 +207,62 @@ def _is_flydsl_dropout_seed(rng_state: Any, device: torch.device) -> bool:
     )
 
 
+# The fp8 kernel is dense self-attention, so top-left == bottom-right causal.
+_FP8_BIAS_TYPES = (
+    type(None),
+    LowerTriangularMask,
+    LowerTriangularFromBottomRightMask,
+)
+
+
+def _fp8_reasons(d: Inputs) -> List[str]:
+    """Why the dense gfx950 fp8 kernel cannot serve `d`. Mirrors the fp8 guards
+    in flydsl_flash_attn_func, so these decline instead of raising in apply."""
+    reasons = []
+    if not is_gfx950():
+        reasons.append("fp8 requires gfx950")
+    if d.query.shape[-1] != 128 or d.value.shape[-1] != 128:
+        reasons.append("fp8 supports head_dim=128 only")
+    if type(d.attn_bias) not in _FP8_BIAS_TYPES:
+        reasons.append(
+            "fp8 is dense only (no varlen, padded/gappy/paged KV, sliding window "
+            "or tensor bias)"
+        )
+    if d.query.shape[1] != d.key.shape[1]:
+        reasons.append("fp8 requires Mq == Mkv")
+    if d.scale is not None:
+        reasons.append("fp8 hardcodes scale 1/sqrt(head_dim)")
+    if d.p != 0.0:
+        reasons.append("fp8 does not support dropout")
+    if d.is_partial:
+        reasons.append("fp8 returns no LSE, so partial attention is unsupported")
+    if d.query.requires_grad or d.key.requires_grad or d.value.requires_grad:
+        reasons.append("fp8 is inference-only (returns no LSE for a backward)")
+    for name, t in (("query", d.query), ("key", d.key), ("value", d.value)):
+        if isinstance(t, ScaledTensor) and t.scale.numel() != 1:
+            reasons.append(
+                f"fp8 {name} needs a single per-tensor descale, "
+                f"got {t.scale.numel()} values"
+            )
+    return reasons
+
+
+def _unpack_fp8(inp: Inputs) -> Tuple[Inputs, Tuple[torch.Tensor, ...]]:
+    """Split ScaledTensor Q/K/V into fp8 data and the kernel's shape-[1] fp32
+    descales; a plain fp8 tensor gets descale 1."""
+    tensors, descales = [], []
+    for t in (inp.query, inp.key, inp.value):
+        if isinstance(t, ScaledTensor):
+            t, scale = t.unpack()
+            scale = scale.reshape(1).to(device=t.device, dtype=torch.float32)
+        else:
+            scale = torch.ones(1, device=t.device, dtype=torch.float32)
+        tensors.append(t)
+        descales.append(scale)
+    q, k, v = tensors
+    return dataclasses.replace(inp, query=q, key=k, value=v), tuple(descales)
+
+
 def _dropout_bwd_reasons(d: Inputs) -> List[str]:
     """Why flydsl.BwOp cannot regenerate and apply the forward's dropout mask."""
     if not is_gfx950():
@@ -209,7 +278,11 @@ class FwOp(AttentionFwOpBase):
 
     OPERATOR = True if importlib.util.find_spec("flydsl") else None
     SUPPORTED_DEVICES: Set[str] = {"cuda"}
-    SUPPORTED_DTYPES: Set[torch.dtype] = {torch.half, torch.bfloat16}
+    SUPPORTED_DTYPES: Set[torch.dtype] = {
+        torch.half,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    }
     # [1, 256] via generic/dualwave; (256, 512] via small-attention kernel on gfx950.
     SUPPORTED_MAX_K = 512
     SUPPORTED_MIN_K = 1
@@ -268,6 +341,8 @@ class FwOp(AttentionFwOpBase):
 
         if not _is_flydsl_available():
             reasons.append("FlyDSL unavailable on this device/arch")
+        if d.query.dtype == torch.float8_e4m3fn:
+            reasons.extend(_fp8_reasons(d))
 
         K = d.query.shape[-1]
         Kv = d.value.shape[-1]
@@ -381,6 +456,13 @@ class FwOp(AttentionFwOpBase):
             raise ValueError("dropout probability must be in [0, 1)")
         if type(inp.attn_bias) not in cls.SUPPORTED_ATTN_BIAS_TYPES:
             raise NotImplementedError("Unsupported attn_bias type")
+        fp8_descales = None
+        if inp.query.dtype == torch.float8_e4m3fn:
+            if needs_gradient:
+                raise NotImplementedError(
+                    "fp8 is inference-only (returns no LSE for a backward)"
+                )
+            inp, fp8_descales = _unpack_fp8(inp)
         if inp.query.ndim == 4:
             D = inp.query.shape[-1]
             if max(D, inp.value.shape[-1]) > 256:
@@ -397,15 +479,18 @@ class FwOp(AttentionFwOpBase):
                     ctx = Context(lse=lse, out=out, op_bw=None)
                 return out, ctx
         if inp.query.ndim == 5:
-            return cls._apply_bmghk(inp, needs_gradient)
+            return cls._apply_bmghk(inp, needs_gradient, fp8_descales)
         if inp.query.ndim != 4:
             raise NotImplementedError("Unsupported number of dimensions")
-        return cls._apply_bmhk(inp, needs_gradient)
+        return cls._apply_bmhk(inp, needs_gradient, fp8_descales)
 
     # ------------------------------------------------------------------ BMGHK
     @classmethod
     def _apply_bmghk(
-        cls, inp: Inputs, needs_gradient: bool
+        cls,
+        inp: Inputs,
+        needs_gradient: bool,
+        fp8_descales: Optional[Tuple[torch.Tensor, ...]] = None,
     ) -> Tuple[torch.Tensor, Optional[Context]]:
         # Flatten the G group axis into H (as ck.FwOp does): expanded 5-D KV
         # (stride[3]==0) -> as_strided drop, otherwise flatten(2, 3).
@@ -440,7 +525,7 @@ class FwOp(AttentionFwOpBase):
             scale=inp.scale,
             output_dtype=inp.output_dtype,
         )
-        out, ctx = cls._apply_bmhk(flat, needs_gradient)
+        out, ctx = cls._apply_bmhk(flat, needs_gradient, fp8_descales)
         out = out.unflatten(2, (G, Hq))
         if ctx is not None:
             # Update the existing context in place so dropout rng_state (and any
@@ -453,7 +538,10 @@ class FwOp(AttentionFwOpBase):
     # ------------------------------------------------------------------- BMHK
     @classmethod
     def _apply_bmhk(
-        cls, inp: Inputs, needs_gradient: bool
+        cls,
+        inp: Inputs,
+        needs_gradient: bool,
+        fp8_descales: Optional[Tuple[torch.Tensor, ...]] = None,
     ) -> Tuple[torch.Tensor, Optional[Context]]:
         from mslk.attention.flydsl import flydsl_flash_attn_func
 
@@ -476,6 +564,8 @@ class FwOp(AttentionFwOpBase):
             )
 
         kw: dict = {"causal": causal, "num_kv_heads": inp.key.shape[-2]}
+        if fp8_descales is not None:
+            kw.update(zip(("q_descale", "k_descale", "v_descale"), fp8_descales))
 
         # xformers keeps kv > q - window_size (window_size keys); window_left
         # counts the keys before the query's own, as in flash-attention.
