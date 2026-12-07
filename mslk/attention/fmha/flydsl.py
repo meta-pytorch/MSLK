@@ -91,9 +91,10 @@ from .utils.op_common import get_operator, register_operator
 # (or ck.BwOp).
 #
 # fp8 (e4m3fn) Q/K/V reach the kernel's dense gfx950 fp8 route, which is far
-# narrower (see _fp8_reasons): inference only, bf16 output, as flash3.FwOp. A
-# ScaledTensor (pack_fp8_tensorwise_per_head) carries the descale; it must be a
-# single per-tensor value. A plain fp8 tensor runs with descale 1.
+# narrower (see _fp8_reasons): inference only, bf16 output, as flash3.FwOp.
+# The kernel requires explicit descales, so Q/K/V must each be a ScaledTensor
+# (pack_fp8_tensorwise_per_head) with a single per-tensor descale; plain fp8 is
+# declined and dispatches elsewhere.
 
 # Causal mask types (LowerTriangularMaskWithTensorBias is causal + tensor bias).
 _CAUSAL_BIAS_TYPES = (
@@ -238,7 +239,9 @@ def _fp8_reasons(d: Inputs) -> List[str]:
     if d.query.requires_grad or d.key.requires_grad or d.value.requires_grad:
         reasons.append("fp8 is inference-only (returns no LSE for a backward)")
     for name, t in (("query", d.query), ("key", d.key), ("value", d.value)):
-        if isinstance(t, ScaledTensor) and t.scale.numel() != 1:
+        if not isinstance(t, ScaledTensor):
+            reasons.append(f"fp8 {name} must be a ScaledTensor carrying its descale")
+        elif t.scale.numel() != 1:
             reasons.append(
                 f"fp8 {name} needs a single per-tensor descale, "
                 f"got {t.scale.numel()} values"
@@ -248,16 +251,14 @@ def _fp8_reasons(d: Inputs) -> List[str]:
 
 def _unpack_fp8(inp: Inputs) -> Tuple[Inputs, Tuple[torch.Tensor, ...]]:
     """Split ScaledTensor Q/K/V into fp8 data and the kernel's shape-[1] fp32
-    descales; a plain fp8 tensor gets descale 1."""
+    descales."""
     tensors, descales = [], []
     for t in (inp.query, inp.key, inp.value):
-        if isinstance(t, ScaledTensor):
-            t, scale = t.unpack()
-            scale = scale.reshape(1).to(device=t.device, dtype=torch.float32)
-        else:
-            scale = torch.ones(1, device=t.device, dtype=torch.float32)
+        if not isinstance(t, ScaledTensor):
+            raise ValueError("fp8 Q/K/V must be ScaledTensors carrying descales")
+        t, scale = t.unpack()
         tensors.append(t)
-        descales.append(scale)
+        descales.append(scale.reshape(1).to(device=t.device, dtype=torch.float32))
     q, k, v = tensors
     return dataclasses.replace(inp, query=q, key=k, value=v), tuple(descales)
 

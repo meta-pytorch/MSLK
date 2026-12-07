@@ -91,6 +91,13 @@ def _require_fp8_kernel() -> None:
         pytest.skip("the FlyDSL fp8 kernel is gfx950-only")
 
 
+def _scaled(x: torch.Tensor, descale: float = 1.0):
+    """fp8 `x` carrying a per-tensor descale, the form flydsl.FwOp accepts."""
+    return pack_fp8_tensorwise_per_head(
+        x, torch.tensor([descale], device=x.device), torch.bfloat16
+    )
+
+
 def _fp32_attention(q, k, v, causal):
     """[B, M, H, K] fp32 attention with the default 1/sqrt(K) scale."""
     s = torch.einsum("bqhd,bkhd->bhqk", q, k) / math.sqrt(q.shape[-1])
@@ -102,10 +109,10 @@ def _fp32_attention(q, k, v, causal):
 
 
 @rocm_only
-@pytest.mark.parametrize("scaled", [False, True], ids=["plain", "scaled"])
+@pytest.mark.parametrize("distinct", [False, True], ids=["unit", "distinct"])
 @pytest.mark.parametrize("fmt", ["BMHK", "BMGHK"])
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
-def test_forward_flydsl_fp8(causal, fmt, scaled):
+def test_forward_flydsl_fp8(causal, fmt, distinct):
     _require_fp8_kernel()
     torch.manual_seed(0)
     # M = 200 is not a multiple of any tile size.
@@ -120,16 +127,10 @@ def test_forward_flydsl_fp8(causal, fmt, scaled):
     else:
         q, k, v = (torch.randn(B, M, 8, K, device="cuda") for _ in range(3))
     # Distinct descales so a swapped or dropped one shows up in the result.
-    scales = (0.5, 0.25, 2.0) if scaled else (1.0, 1.0, 1.0)
+    scales = (0.5, 0.25, 2.0) if distinct else (1.0, 1.0, 1.0)
     q8, k8, v8 = (x.div(s).to(_FP8) for x, s in zip((q, k, v), scales))
     deq = [x.float() * s for x, s in zip((q8, k8, v8), scales)]
-    if scaled:
-        q8, k8, v8 = (
-            pack_fp8_tensorwise_per_head(
-                x, torch.tensor([s], device="cuda"), torch.bfloat16
-            )
-            for x, s in zip((q8, k8, v8), scales)
-        )
+    q8, k8, v8 = (_scaled(x, s) for x, s in zip((q8, k8, v8), scales))
     bias = fmha.attn_bias.LowerTriangularMask() if causal else None
 
     # No op given: dispatch must find the fp8 route on its own.
@@ -148,26 +149,31 @@ def test_forward_flydsl_fp8(causal, fmt, scaled):
 @rocm_only
 def test_forward_flydsl_fp8_declines():
     _require_fp8_kernel()
-    q = torch.randn(2, 64, 4, 128, device="cuda").to(_FP8)
+    x = torch.randn(2, 64, 4, 128, device="cuda").to(_FP8)
+    q = _scaled(x)
 
     def reasons(*qkv, **kw) -> str:
         return "\n".join(flydsl.FwOp.not_supported_reasons(fmha.Inputs(*qkv, **kw)))
 
     assert reasons(q, q, q) == ""
-    q64 = q[..., :64].contiguous()
+    # Plain fp8 has no descale for the kernel: declined, and dispatch keeps
+    # sending it where it went before flydsl.FwOp listed fp8.
+    assert "must be a ScaledTensor" in reasons(x, q, q)
+    assert _dispatch_fw(fmha.Inputs(x, x, x), False) is fmha.triton_splitk.FwOp
+    q64 = _scaled(x[..., :64].contiguous())
     assert "head_dim=128 only" in reasons(q64, q64, q64)
-    assert "Mq == Mkv" in reasons(q[:, :32], q, q)
+    assert "Mq == Mkv" in reasons(_scaled(x[:, :32]), q, q)
     assert "scale 1/sqrt" in reasons(q, q, q, scale=0.1)
     assert "dropout" in reasons(q, q, q, p=0.1)
     assert "partial" in reasons(q, q, q, is_partial=True)
-    qv = q.reshape(1, 128, 4, 128)
+    qv = _scaled(x.reshape(1, 128, 4, 128))
     varlen = fmha.attn_bias.BlockDiagonalMask.from_seqlens([64, 64])
     assert "dense only" in reasons(qv, qv, qv, attn_bias=varlen)
     per_head = pack_fp8_tensorwise_per_head(
-        q, torch.ones(2, 4, device="cuda"), torch.bfloat16
+        x, torch.ones(2, 4, device="cuda"), torch.bfloat16
     )
     assert "per-tensor descale" in reasons(per_head, q, q)
-    assert "inference-only" in reasons(q.clone().requires_grad_(), q, q)
+    assert "inference-only" in reasons(x.clone().requires_grad_(), q, q)
     # Callers that ask for a context outright must fail loudly: there is no LSE.
     with pytest.raises(NotImplementedError, match="inference-only"):
         flydsl.FwOp.apply(fmha.Inputs(q, q, q), needs_gradient=True)
