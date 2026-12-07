@@ -96,6 +96,31 @@ def _unserialize_op(op):
     return op
 
 
+def _qkv_look_packed(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+) -> bool:
+    """
+    Whether Q/K/V look like the three slices of one tensor of shape
+    `[..., 3, H, K]`, e.g. `[B, M, 3, H, K]` unbound on dim 2, or a BMK
+    `[B, M, 3 * K]` split in three. That is the layout in which the backward
+    pass can create the gradients of Q/K/V in a single storage, so that
+    `unbind`'s backward avoids a `torch.stack`.
+
+    This only looks at shapes and strides, not at the storage, so that
+    `torch.compile` can trace it. Getting it wrong only changes how the
+    gradients are laid out, not their values.
+    """
+    H, K = query.shape[-2], query.shape[-1]
+    return (
+        query.shape == key.shape == value.shape
+        and query.stride() == key.stride() == value.stride()
+        and query.stride(-1) == 1
+        # The stride of a dimension of size 1 is arbitrary
+        and (H == 1 or query.stride(-2) == K)
+        and query.stride(-3) == 3 * H * K
+    )
+
+
 class _fMHA(torch.autograd.Function):
     @staticmethod
     # type: ignore
@@ -166,12 +191,7 @@ class _fMHA(torch.autograd.Function):
         # (1) It's not a big issue to create a shared storage
         # (2) The heuristic needs to pass `torch.compile`
         #  (this is also why we run it in the FW pass, the BW pass is stricter)
-        ctx.qkv_share_storage = (
-            inp.query.shape[0] == inp.key.shape[0]
-            and inp.query.shape[-1] == inp.value.shape[-1]
-            and inp.query.stride(-2)
-            == (inp.key.shape[-1] + inp.query.shape[-1] + inp.value.shape[-1])
-        )
+        ctx.qkv_share_storage = _qkv_look_packed(inp.query, inp.key, inp.value)
 
         ctx.scale = inp.scale
         ctx.attn_bias_ctx = attn_bias_ctx
