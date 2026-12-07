@@ -405,7 +405,9 @@ class BwOp(AttentionBwOpBase):
         seqstart_k, seqstart_q, max_seqlen_q, max_seqlen_k = _get_seqlen_info(inp)
         dtype = inp.query.dtype
 
-        rng_seed = rng_offset = torch.Tensor()
+        # aten only reads these when there is dropout. Keep them on the device
+        # of the inputs so that torch.compile doesn't complain about mixed devices.
+        rng_seed = rng_offset = inp.query.new_empty(0, dtype=torch.int64)
         if inp.p != 0.0:
             assert ctx.rng_state is not None
             rng_seed, rng_offset = ctx.rng_state
@@ -449,6 +451,9 @@ class BwOp(AttentionBwOpBase):
                 )
                 else None
             ),
+            # Q/K/V look like slices of one QKV tensor: create their gradients
+            # in a single `[B, M, 3, H, K]` storage, to save `unbind` a `stack`
+            shared_storage_dqdkdv=ctx.qkv_share_storage,
         )
 
         # c++/CUDA implementation returns an uninitialized tensor if bias doesn't

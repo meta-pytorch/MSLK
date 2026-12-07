@@ -435,19 +435,21 @@ if _C_flashattention3 is not None:  # noqa: C901
         )
         return res
 
+    def _empty_dqkv(query: torch.Tensor) -> torch.Tensor:
+        """
+        Uninitialized gradient for a packed QKV tensor of shape `[..., 3, H, K]`,
+        where `query` has shape `[..., H, K]`
+        """
+        return query.new_empty((*query.shape[:-2], 3, *query.shape[-2:]))
+
     def _create_dq_dk_dv(
         grads_share_storage: bool, query, key, value
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Create dq,dk,dv
-        # If Q/K/V come from a single QKV tensor, let's put the gradient in the
-        # right strides, so we can avoid a `cat`
+        # NOTE: `grads_share_storage=True` makes `flash_bwd` fail, as its
+        # outputs then alias each other. Use `flash_bwd_packed` instead.
         if grads_share_storage:
-            chunk = torch.empty(
-                (*query.shape[0:-2], 3, query.shape[-2], query.shape[-1]),
-                dtype=query.dtype,
-                device=query.device,
-            )
-            return chunk.select(-3, 0), chunk.select(-3, 1), chunk.select(-3, 2)
+            dq, dk, dv = _empty_dqkv(query).unbind(-3)
+            return dq, dk, dv
         return torch.empty_like(query), torch.empty_like(key), torch.empty_like(value)
 
     @torch.library.custom_op(
@@ -471,6 +473,47 @@ if _C_flashattention3 is not None:  # noqa: C901
         window_right: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         dq, dk, dv = _create_dq_dk_dv(grads_share_storage, query, key, value)
+        _mha_bwd_into(
+            dq,
+            dk,
+            dv,
+            dout,
+            query,
+            key,
+            value,
+            out,
+            softmax_lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            is_causal,
+            window_left,
+            window_right,
+        )
+        return dq, dk, dv
+
+    def _mha_bwd_into(
+        dq: torch.Tensor,
+        dk: torch.Tensor,
+        dv: torch.Tensor,
+        dout: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor,
+        softmax_lse: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float,
+        is_causal: bool,
+        window_left: int,
+        window_right: int,
+    ) -> None:
+        """Runs FAv3's backward kernel, writing into dq/dk/dv"""
         is_deterministic = torch.are_deterministic_algorithms_enabled()
         if cu_seqlens_q is None:
             assert cu_seqlens_k is None
@@ -501,7 +544,56 @@ if _C_flashattention3 is not None:  # noqa: C901
             is_deterministic,
             0,  # not used, sm_margin
         )
-        return dq, dk, dv
+
+    # Returns dq/dk/dv in a single tensor, so that they share one storage, which
+    # lets `unbind`'s backward return a view instead of calling `torch.stack`.
+    # Returning dq/dk/dv as three views of it from `flash_bwd` is not an option,
+    # as a custom op's outputs must not alias each other.
+    @torch.library.custom_op(
+        "mslk_flash3::flash_bwd_packed", mutates_args=(), device_types=["cuda"]
+    )
+    def mha_bwd_packed(
+        dout: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor,
+        softmax_lse: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float,
+        is_causal: bool,
+        window_left: int,
+        window_right: int,
+    ) -> torch.Tensor:
+        dqkv = _empty_dqkv(query)
+        dq, dk, dv = dqkv.unbind(-3)
+        _mha_bwd_into(
+            dq,
+            dk,
+            dv,
+            dout,
+            query,
+            key,
+            value,
+            out,
+            softmax_lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            is_causal,
+            window_left,
+            window_right,
+        )
+        return dqkv
+
+    @torch.library.register_fake("mslk_flash3::flash_bwd_packed")
+    def mha_bwd_packed_fake(dout: torch.Tensor, query: torch.Tensor, *args, **kwargs):
+        return _empty_dqkv(query)
 
     @torch.library.register_fake("mslk_flash3::flash_bwd")
     def mha_bwd_fake(
@@ -569,6 +661,10 @@ if _C_flashattention3 is not None:  # noqa: C901
             )
             // 2
         )
+
+    @register_flop_formula(torch.ops.mslk_flash3.flash_bwd_packed, get_raw=True)
+    def mha_bwd_packed_flops(dout, query, key, value, *args, **kwargs):
+        return mha_bwd_flops(False, dout, query, key, value, *args, **kwargs)
 
 
 @register_operator
@@ -749,6 +845,8 @@ class BwOp(AttentionBwOpBase):
     __doc__ = FwOp.__doc__
 
     OPERATOR = get_operator("mslk_flash3", "flash_bwd")
+    # Like OPERATOR, but returns dq/dk/dv stacked in one `[..., 3, H, K]` tensor
+    OPERATOR_PACKED = get_operator("mslk_flash3", "flash_bwd_packed")
     SUPPORTED_DEVICES = FwOp.SUPPORTED_DEVICES
     CUDA_MINIMUM_COMPUTE_CAPABILITY = FwOp.CUDA_MINIMUM_COMPUTE_CAPABILITY
     CUDA_MAXIMUM_COMPUTE_CAPABILITY = FwOp.CUDA_MAXIMUM_COMPUTE_CAPABILITY
@@ -817,8 +915,7 @@ class BwOp(AttentionBwOpBase):
 
         if inp.query.numel() and inp.key.numel():
             win_left, win_right = _window_size(inp.attn_bias)
-            dq, dk, dv = cls.OPERATOR(
-                ctx.qkv_share_storage,
+            args = (
                 grad.reshape(kernel_out_shape).contiguous(),
                 inp.query,
                 inp.key,
@@ -829,12 +926,19 @@ class BwOp(AttentionBwOpBase):
                 cu_seqlens_k,
                 max_seqlen_q,
                 max_seqlen_k,
-                window_left=win_left,
-                window_right=win_right,
-                softmax_scale=inp.scale_float,
-                is_causal=_is_causal(inp.attn_bias),
             )
-            grads = Gradients(dq, dk, dv)
+            kwargs = {
+                "window_left": win_left,
+                "window_right": win_right,
+                "softmax_scale": inp.scale_float,
+                "is_causal": _is_causal(inp.attn_bias),
+            }
+            if ctx.qkv_share_storage:
+                # Q/K/V look like slices of one QKV tensor: create their
+                # gradients in a single storage, to save `unbind` a `stack`
+                grads = Gradients(*cls.OPERATOR_PACKED(*args, **kwargs).unbind(-3))
+            else:
+                grads = Gradients(*cls.OPERATOR(False, *args, **kwargs))
         else:
             grads = Gradients(
                 dq=torch.zeros_like(inp.query),
