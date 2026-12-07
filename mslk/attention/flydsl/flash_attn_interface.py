@@ -309,6 +309,7 @@ def _build_dense_fp8(
     lazy_rescale: bool,
     setprio: bool,
     enable_stagger: bool,
+    cross_seqlen: bool,
 ):
     """Build (and cache) the dense gfx950 fp8 launcher."""
     from .flash_attn_fp8_gfx950 import build_flash_attn_dualwave_swp_fp8_module
@@ -324,6 +325,7 @@ def _build_dense_fp8(
         dualwave_swp_lazy_rescale=lazy_rescale,
         dualwave_swp_setprio=setprio,
         dualwave_swp_enable_stagger=enable_stagger,
+        cross_seqlen=cross_seqlen,
     )
 
 
@@ -2568,6 +2570,8 @@ def flydsl_flash_attn_func(
                     lazy_rescale=dualwave_swp_lazy_rescale,
                     setprio=dualwave_swp_setprio,
                     enable_stagger=dualwave_swp_enable_stagger,
+                    # Without it, causal Mq < Mkv leaves a diagonal tile unmasked.
+                    cross_seqlen=cross,
                 )
             else:
                 # f16 excluded from dualwave: its narrow exponent overflows the

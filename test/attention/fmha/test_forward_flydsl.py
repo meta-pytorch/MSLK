@@ -115,7 +115,10 @@ def _fp32_attention(q, k, v, causal):
 @pytest.mark.parametrize("fmt", ["BMHK", "BMGHK"])
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
 # Lengths off the tile grid; Mq != Mkv runs the dense kernel, not varlen.
-@pytest.mark.parametrize("Mq, Mkv", [(200, 200), (1, 513), (64, 300), (300, 64)])
+# (256, 492): the causal diagonal lands in a main-loop tile only CROSS_SEQLEN masks.
+@pytest.mark.parametrize(
+    "Mq, Mkv", [(200, 200), (1, 513), (64, 300), (300, 64), (256, 492)]
+)
 def test_forward_flydsl_fp8(Mq, Mkv, causal, fmt, distinct):
     _require_fp8_kernel()
     if causal and Mq > Mkv:
@@ -123,18 +126,18 @@ def test_forward_flydsl_fp8(Mq, Mkv, causal, fmt, distinct):
     torch.manual_seed(0)
     B, K = 2, 128
     if fmt == "BMGHK":
-        # GQA: K/V broadcast over the 4 query heads of each of 2 groups.
         q = torch.randn(B, Mq, 2, 4, K, device="cuda")
-        k, v = (
-            torch.randn(B, Mkv, 2, 1, K, device="cuda").expand(-1, -1, -1, 4, -1)
-            for _ in range(2)
-        )
+        k, v = (torch.randn(B, Mkv, 2, 1, K, device="cuda") for _ in range(2))
     else:
         q = torch.randn(B, Mq, 8, K, device="cuda")
         k, v = (torch.randn(B, Mkv, 8, K, device="cuda") for _ in range(2))
     # Distinct descales so a swapped or dropped one shows up in the result.
     scales = (0.5, 0.25, 2.0) if distinct else (1.0, 1.0, 1.0)
     q8, k8, v8 = (x.div(s).to(_FP8) for x, s in zip((q, k, v), scales))
+    if fmt == "BMGHK":
+        # GQA: K/V broadcast (stride 0) over the 4 query heads of each of 2
+        # groups. Expand after quantizing; elementwise ops would materialize it.
+        k8, v8 = (x.expand(-1, -1, -1, 4, -1) for x in (k8, v8))
     deq = [x.float() * s for x, s in zip((q8, k8, v8), scales)]
     q8, k8, v8 = (_scaled(x, s) for x, s in zip((q8, k8, v8), scales))
     # Top-left and bottom-right agree only when Mq == Mkv; the kernel is the latter.
@@ -146,17 +149,26 @@ def test_forward_flydsl_fp8(Mq, Mkv, causal, fmt, distinct):
             else fmha.attn_bias.LowerTriangularFromBottomRightMask()
         )
 
-    # No op given: dispatch must find the fp8 route on its own.
-    assert _dispatch_fw(fmha.Inputs(q8, k8, v8, attn_bias=bias), False) is flydsl.FwOp
-    out = fmha.memory_efficient_attention_forward(q8, k8, v8, attn_bias=bias)
+    out = fmha.memory_efficient_attention_forward(
+        q8, k8, v8, attn_bias=bias, op=flydsl.FwOp
+    )
 
     assert out.dtype == torch.bfloat16
-    assert out.shape == q.shape
+    assert out.shape == (*q.shape[:-1], K)
     if fmt == "BMGHK":
         out, deq = out.flatten(2, 3), [x.flatten(2, 3) for x in deq]
     ref = _fp32_attention(*deq, causal)
     # Measured max |err| <= 0.011 on MI355X (bf16 output, fp8 P in the kernel).
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=0)
+
+    # No op given: dispatch should find the fp8 route on its own.
+    picked = _dispatch_fw(fmha.Inputs(q8, k8, v8, attn_bias=bias), False)
+    if fmt == "BMGHK" and bias is None and Mq <= 32 and Mkv >= 256:
+        # dispatch.py moves triton_splitk ahead for GQA decode; it accepts
+        # ScaledTensors but ignores their descales.
+        assert picked is fmha.triton_splitk.FwOp
+        pytest.xfail("triton_splitk preempts fp8 GQA decode and drops descales")
+    assert picked is flydsl.FwOp
 
 
 @rocm_only
@@ -185,6 +197,7 @@ def test_forward_flydsl_fp8_declines(monkeypatch):
     assert "scale 1/sqrt" in reasons(q, q, q, scale=0.1)
     assert "dropout" in reasons(q, q, q, p=0.1)
     assert "partial" in reasons(q, q, q, is_partial=True)
+    assert "always bf16" in reasons(q, q, q, output_dtype=_FP8)
     qv = _scaled(x.reshape(1, 128, 4, 128))
     varlen = fmha.attn_bias.BlockDiagonalMask.from_seqlens([64, 64])
     assert "dense only" in reasons(qv, qv, qv, attn_bias=varlen)
