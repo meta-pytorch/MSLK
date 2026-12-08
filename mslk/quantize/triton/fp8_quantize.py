@@ -1301,8 +1301,14 @@ def triton_quantize_fp8_tensor(
     scale_ready = torch.zeros(1, device=a.device, dtype=torch.int32)
     scale_out = torch.empty((), device=a.device, dtype=torch.float32)
 
-    # Output tensor matches shape of a but is contiguous.
+    # Output preserves the memory format of dense inputs; non-dense views
+    # receive a dense output.
     a_fp8 = torch.empty_like(a, dtype=pt_dtype)
+    # The kernel reads a and writes a_fp8 at the same flat offsets, so a must
+    # have the same dense layout as a_fp8. Views that skip elements, such as
+    # a[:, :n], do not, so copy them first.
+    if a.stride() != a_fp8.stride():
+        a = a.clone()
 
     with torch.cuda.device(a.device.index):
         _kernel_quantize_fp8_tensor[(num_sms,)](
@@ -1336,14 +1342,15 @@ def quantize_fp8_tensor(
     Quantize a tensor to fp8 with a single scale factor across the entire tensor.
 
     The scale is computed as MAX_FP8 / max(abs(a)) and applied uniformly.
-    Handles non-contiguous input tensors and returns a contiguous output.
+    Handles non-contiguous input tensors and returns a dense output, preserving
+    the memory format of dense inputs.
 
     Args:
         a (Tensor): Input tensor of any shape. May be non-contiguous.
         use_triton (bool): Whether to use optimized triton kernel.
 
     Returns:
-        torch.Tensor: fp8 quantized tensor (contiguous, same shape as input).
+        torch.Tensor: dense fp8 quantized tensor with the same shape as input.
         torch.Tensor: scalar reciprocal scale tensor (fp32).
     """
     if a.device == torch.device("cpu"):
