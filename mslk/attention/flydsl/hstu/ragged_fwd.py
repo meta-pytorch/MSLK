@@ -1424,6 +1424,10 @@ def _bind_mfma_accs(fx, Vec, elem_dtype, *shapes):
     return accs
 
 
+def _rows_bounded(t: torch.Tensor) -> bool:
+    return t.stride(2) == 1 and t.stride(0) >= t.shape[2]
+
+
 def hstu_ragged_fwd(
     N: int,
     alpha: float,
@@ -1448,11 +1452,13 @@ def hstu_ragged_fwd(
 
     Every sequence must be at most ``N`` tokens (T1 checks this; checking it
     here would need a host sync): rows past ``N`` are not written. ``M``
-    ([T, H] float32) is written for softmax heads only; for SiLU heads its
-    contents are unspecified (the backward does not read it).
+    ([T, H] float32) holds the log-sum-exp for softmax heads and zeros for
+    SiLU heads.
     ``num_softmax_heads`` is 0 (all SiLU) or H (all softmax). The tiled kernel
-    reads strided q/k/v (e.g. slices of a packed qkv) in place; the pipelined
-    one copies them to contiguous when their strides do not fit it.
+    reads strided q/k/v (e.g. slices of a packed qkv) in place, except K/V
+    whose token stride is shorter than a row (e.g. broadcast with stride 0),
+    which it copies to contiguous; the pipelined one copies them to
+    contiguous when their strides do not fit it.
 
     ``kernel``: ``"pipelined"`` is the gfx950 flash-attention pipeline
     (:mod:`.ragged_fwd_gfx950`), ``"tiled"`` the kernel of this module.
@@ -1527,11 +1533,14 @@ def hstu_ragged_fwd(
         scale_mode = SCALE_TOKEN
 
     out = torch.empty(v.shape, dtype=q.dtype, device=q.device)
-    M = torch.empty((num_tokens, num_heads), dtype=torch.float32, device=q.device)
+    M = (torch.empty if softmax else torch.zeros)(
+        (num_tokens, num_heads), dtype=torch.float32, device=q.device
+    )
     num_seqs = seq_offsets.shape[0] - 1
     if num_tokens == 0 or num_seqs == 0 or N == 0:
         out.zero_()
-        M.fill_(float("-inf"))
+        if softmax:
+            M.fill_(float("-inf"))
         return out, M
 
     seq_offsets = seq_offsets.to(torch.int32)
@@ -1573,6 +1582,14 @@ def hstu_ragged_fwd(
         )
         return out, M
 
+    # K/V tiles are bounded by the sequence's rows times the token stride,
+    # which must cover a whole row.
+    if not _rows_bounded(k):
+        k = k.contiguous()
+    if shared_kv:
+        v = k
+    elif not _rows_bounded(v):
+        v = v.contiguous()
     launcher = build_ragged_fwd(
         head_dim,
         hidden_dim,
