@@ -33,10 +33,14 @@ def _fold_heads(*tensors: torch.Tensor) -> bool:
         return False
 
     def foldable(t: torch.Tensor) -> bool:
-        return t.stride(0) == H * t.stride(1) and t.stride(2) == t.shape[-1]
+        return (
+            t.stride(0) == H * t.stride(1)
+            and t.stride(2) == t.shape[-1]
+            and t.stride(3) == 1
+        )
 
     def heads_adjacent(t: torch.Tensor) -> bool:
-        return t.stride(1) == t.shape[-1]
+        return t.stride(1) == t.shape[-1] and t.stride(3) == 1
 
     fold_copies = sum(t.numel() for t in tensors if not foldable(t))
     bmhk_copies = sum(t.numel() for t in tensors if not heads_adjacent(t))
