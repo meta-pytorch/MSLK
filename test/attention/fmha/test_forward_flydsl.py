@@ -161,14 +161,9 @@ def test_forward_flydsl_fp8(Mq, Mkv, causal, fmt, distinct):
     # Measured max |err| <= 0.011 on MI355X (bf16 output, fp8 P in the kernel).
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=0)
 
-    # No op given: dispatch should find the fp8 route on its own.
-    picked = _dispatch_fw(fmha.Inputs(q8, k8, v8, attn_bias=bias), False)
-    if fmt == "BMGHK" and bias is None and Mq <= 32 and Mkv >= 256:
-        # dispatch.py moves triton_splitk ahead for GQA decode; it accepts
-        # ScaledTensors but ignores their descales.
-        assert picked is fmha.triton_splitk.FwOp
-        pytest.xfail("triton_splitk preempts fp8 GQA decode and drops descales")
-    assert picked is flydsl.FwOp
+    # No op given: dispatch must find the fp8 route on its own, including GQA
+    # decode, where dispatch.py tries triton_splitk first.
+    assert _dispatch_fw(fmha.Inputs(q8, k8, v8, attn_bias=bias), False) is flydsl.FwOp
 
 
 @rocm_only
@@ -185,6 +180,9 @@ def test_forward_flydsl_fp8_declines(monkeypatch):
     # sending it where it went before flydsl.FwOp listed fp8.
     assert "must be a ScaledTensor" in reasons(x, q, q)
     assert _dispatch_fw(fmha.Inputs(x, x, x), False) is fmha.triton_splitk.FwOp
+    # triton_splitk would drop a ScaledTensor's descales, so it declines them.
+    triton = fmha.triton_splitk.FwOp.not_supported_reasons(fmha.Inputs(q, q, q))
+    assert "ScaledTensor descales are not applied" in triton
     q64 = _scaled(x[..., :64].contiguous())
     assert "head_dim=128 only" in reasons(q64, q64, q64)
     # Mq != Mkv runs dense, but the kernel's causal mask is bottom-right only.
@@ -228,3 +226,21 @@ def test_forward_flydsl_fp8_declines(monkeypatch):
     # Callers that ask for a context outright must fail loudly: there is no LSE.
     with pytest.raises(NotImplementedError, match="inference-only"):
         flydsl.FwOp.apply(fmha.Inputs(q, q, q), needs_gradient=True)
+
+
+@rocm_only
+@pytest.mark.parametrize("scaled", [False, True], ids=["plain", "scaled"])
+def test_forward_flydsl_fp8_custom_op(scaled):
+    # The torch.compile entry point promises bf16 for any fp8 query, whichever
+    # op serves it (plain fp8: triton_splitk; ScaledTensor: flydsl.FwOp).
+    _require_fp8_kernel()
+    torch.manual_seed(0)
+    x = [torch.randn(2, 256, 8, 128, device="cuda").to(_FP8) for _ in range(3)]
+    qkv = [_scaled(t, s) for t, s in zip(x, (0.5, 0.25, 2.0))] if scaled else x
+    op = torch.ops.mslk.memory_efficient_attention_forward
+    eager = op(*qkv)
+    assert eager.dtype == torch.bfloat16
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda q, k, v: op(q, k, v).float(), fullgraph=True)
+    torch.testing.assert_close(compiled(*qkv), eager.float(), atol=0, rtol=0)
+    torch.library.opcheck(op.default, tuple(qkv), test_utils=("test_faketensor",))
