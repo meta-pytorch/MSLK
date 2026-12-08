@@ -323,8 +323,9 @@ def _dispatch_fw(inp: Inputs, needs_gradient: bool) -> Type[AttentionFwOpBase]:
     """
     priority_list_ops = _dispatch_fw_priority_list(inp, needs_gradient)
     extra_op_reasons = []
-    # flydsl's fp8 kernel returns no LSE. A ScaledTensor never requires grad, so
-    # flydsl.FwOp.not_supported_reasons cannot see that a gradient is needed.
+    # flydsl's fp8 kernel returns no LSE. pack_fp8_tensorwise_per_head's tensors do
+    # not require grad, so flydsl.FwOp.not_supported_reasons cannot see that a
+    # gradient is needed.
     if (
         needs_gradient
         and inp.query.dtype == torch.float8_e4m3fn

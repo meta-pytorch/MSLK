@@ -217,6 +217,15 @@ _FP8_BIAS_TYPES = (
 )
 
 
+def _is_fp8_native_scale(d: Inputs) -> bool:
+    """Whether `d.scale` is the 1/sqrt(head_dim) the fp8 kernel hardcodes. Compared
+    with a tolerance: the kernel scales in fp32, and 128**-0.5 and
+    1 / math.sqrt(128) differ in the last bit of a double."""
+    return d.scale is None or math.isclose(
+        d.scale, d.query.shape[-1] ** -0.5, rel_tol=1e-6
+    )
+
+
 def _fp8_reasons(d: Inputs) -> List[str]:
     """Why the dense gfx950 fp8 kernel cannot serve `d`. Mirrors the fp8 guards
     in flydsl_flash_attn_func, so these decline instead of raising in apply."""
@@ -236,19 +245,16 @@ def _fp8_reasons(d: Inputs) -> List[str]:
     if type(d.attn_bias) is LowerTriangularMask and d.query.shape[1] != d.key.shape[1]:
         reasons.append("fp8 causal with Mq != Mkv is bottom-right only")
     # The launcher passes flattened Q/K/V/O to the kernel with int32 sizes; O has
-    # Q's size. _apply_bmghk drops broadcast (stride-0) K/V heads before that.
+    # Q's size. _apply_bmghk drops K/V heads that are both broadcast (stride 0)
+    # before that.
     kv_numel = d.key.numel()
-    if d.key.ndim == 5 and d.key.stride(3) == 0:
+    if d.key.ndim == 5 and d.key.stride(3) == 0 and d.value.stride(3) == 0:
         kv_numel //= d.key.shape[3]
     if max(d.query.numel(), kv_numel) >= 2**31:
         reasons.append("fp8 query/key/value must have fewer than 2^31 elements")
     if d.output_dtype not in (None, torch.bfloat16):
         reasons.append("fp8 output is always bf16")
-    # Compared with a tolerance: the kernel scales in fp32, and 128**-0.5 and
-    # 1 / math.sqrt(128) differ in the last bit of a double.
-    if d.scale is not None and not math.isclose(
-        d.scale, d.query.shape[-1] ** -0.5, rel_tol=1e-6
-    ):
+    if not _is_fp8_native_scale(d):
         reasons.append("fp8 hardcodes scale 1/sqrt(head_dim)")
     if d.p != 0.0:
         reasons.append("fp8 does not support dropout")
@@ -281,9 +287,10 @@ def _unpack_fp8(inp: Inputs) -> Tuple[Inputs, Tuple[torch.Tensor, ...]]:
         tensors.append(t)
         descales.append(scale.reshape(1))
     q, k, v = tensors
-    # _fp8_reasons only accepts the kernel's own scale, and flydsl_flash_attn_func
-    # refuses any sm_scale for fp8.
-    inp = dataclasses.replace(inp, query=q, key=k, value=v, scale=None)
+    # flydsl_flash_attn_func refuses any sm_scale for fp8, the kernel's own
+    # included. Any other scale is left for it to refuse.
+    scale = None if _is_fp8_native_scale(inp) else inp.scale
+    inp = dataclasses.replace(inp, query=q, key=k, value=v, scale=scale)
     return inp, tuple(descales)
 
 
@@ -524,9 +531,9 @@ class FwOp(AttentionFwOpBase):
         fp8_descales: Optional[Tuple[torch.Tensor, ...]] = None,
     ) -> Tuple[torch.Tensor, Optional[Context]]:
         # Flatten the G group axis into H (as ck.FwOp does): expanded 5-D KV
-        # (stride[3]==0) -> as_strided drop, otherwise flatten(2, 3).
+        # (stride[3]==0 on both) -> as_strided drop, otherwise flatten(2, 3).
         [_, _, G, Hq, _] = inp.query.shape
-        if inp.key.stride()[3] == 0:
+        if inp.key.stride()[3] == 0 and inp.value.stride()[3] == 0:
             ks, kst = inp.key.size(), inp.key.stride()
             key = inp.key.as_strided(
                 (ks[0], ks[1], ks[2], ks[4]), (kst[0], kst[1], kst[2], kst[4])
