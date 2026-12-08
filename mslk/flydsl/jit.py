@@ -129,8 +129,8 @@ def ptr_arg(tensor: Any) -> Any:
     """
     import flydsl.compiler as flyc  # pyre-ignore[21]
     import flydsl.expr as fx  # pyre-ignore[21]
+    from torch._subclasses.fake_tensor import is_fake_tensor
 
-    cls = type(tensor)
-    if cls.__name__ == "FakeTensor" or "fake_tensor" in cls.__module__:
+    if is_fake_tensor(tensor):
         return flyc.from_c_void_p(fx.Uint8, 0)
     return flyc.from_c_void_p(fx.Uint8, tensor.data_ptr())
