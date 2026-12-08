@@ -97,6 +97,15 @@ def test_single_group_and_through_the_op():
     _check(inputs, via_op=True)
 
 
+@pytest.mark.parametrize("name", ["k", "v"])
+def test_broadcast_kv(name):
+    """K or V expanded over tokens (token stride 0)."""
+    inputs = make_grouped_inputs(3, [200, 64], 2, 128, 128, 0.6, device=_CUDA, seed=14)
+    t = inputs[name]
+    inputs[name] = t[:1].expand(t.shape)
+    _check(inputs)
+
+
 def test_empty_groups_and_sequences():
     # Group 1 has only empty sequences; others mix empty and non-empty ones.
     lengths = torch.tensor([0, 37, 1, 0, 0, 0, 64, 0, 129])
