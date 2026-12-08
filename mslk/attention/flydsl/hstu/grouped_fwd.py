@@ -24,6 +24,7 @@ from .ragged_fwd import (
     _DTYPES,
     _first_supported,
     _LOG2E,
+    _rows_bounded,
     build_ragged_fwd,
     check_supported,
     FwdConfig,
@@ -142,6 +143,10 @@ def hstu_grouped_fwd(
             .contiguous()
         )
 
+    if not _rows_bounded(k):
+        k = k.contiguous()
+    if not _rows_bounded(v):
+        v = v.contiguous()
     meta, prefix_base, settings_base = grouped_metadata(
         seq_offsets,
         max_seq_len_tensor,
