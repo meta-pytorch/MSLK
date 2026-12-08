@@ -2344,6 +2344,11 @@ def flydsl_flash_attn_func(
                 raise ValueError(
                     f"flydsl_flash_attn_func: {name} must be a shape-[1] float32 tensor"
                 )
+        # The fp8 launcher takes flattened Q/K/V/O with int32 sizes (O: Q's size).
+        if max(q.numel(), k.numel(), v.numel()) >= 2**31:
+            raise ValueError(
+                "flydsl_flash_attn_func: fp8 q/k/v must have fewer than 2^31 elements"
+            )
 
     if varlen and cu_seqlens_kv is None:
         raise ValueError(

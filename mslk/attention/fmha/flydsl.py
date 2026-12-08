@@ -235,9 +235,20 @@ def _fp8_reasons(d: Inputs) -> List[str]:
         )
     if type(d.attn_bias) is LowerTriangularMask and d.query.shape[1] != d.key.shape[1]:
         reasons.append("fp8 causal with Mq != Mkv is bottom-right only")
-    if d.output_dtype is not None:
+    # The launcher passes flattened Q/K/V/O to the kernel with int32 sizes; O has
+    # Q's size. _apply_bmghk drops broadcast (stride-0) K/V heads before that.
+    kv_numel = d.key.numel()
+    if d.key.ndim == 5 and d.key.stride(3) == 0:
+        kv_numel //= d.key.shape[3]
+    if max(d.query.numel(), kv_numel) >= 2**31:
+        reasons.append("fp8 query/key/value must have fewer than 2^31 elements")
+    if d.output_dtype not in (None, torch.bfloat16):
         reasons.append("fp8 output is always bf16")
-    if d.scale is not None:
+    # Compared with a tolerance: the kernel scales in fp32, and 128**-0.5 and
+    # 1 / math.sqrt(128) differ in the last bit of a double.
+    if d.scale is not None and not math.isclose(
+        d.scale, d.query.shape[-1] ** -0.5, rel_tol=1e-6
+    ):
         reasons.append("fp8 hardcodes scale 1/sqrt(head_dim)")
     if d.p != 0.0:
         reasons.append("fp8 does not support dropout")
@@ -270,7 +281,10 @@ def _unpack_fp8(inp: Inputs) -> Tuple[Inputs, Tuple[torch.Tensor, ...]]:
         tensors.append(t)
         descales.append(scale.reshape(1))
     q, k, v = tensors
-    return dataclasses.replace(inp, query=q, key=k, value=v), tuple(descales)
+    # _fp8_reasons only accepts the kernel's own scale, and flydsl_flash_attn_func
+    # refuses any sm_scale for fp8.
+    inp = dataclasses.replace(inp, query=q, key=k, value=v, scale=None)
+    return inp, tuple(descales)
 
 
 def _dropout_bwd_reasons(d: Inputs) -> List[str]:
@@ -345,7 +359,14 @@ class FwOp(AttentionFwOpBase):
 
     @classmethod
     def not_supported_reasons(cls, d: Inputs) -> List[str]:
-        reasons = super().not_supported_reasons(d)
+        # bf16 is what the fp8 kernel writes, not a custom output dtype;
+        # _fp8_reasons checks fp8's output_dtype instead.
+        is_fp8_bf16 = (
+            d.query.dtype == torch.float8_e4m3fn and d.output_dtype == torch.bfloat16
+        )
+        reasons = super().not_supported_reasons(
+            dataclasses.replace(d, output_dtype=None) if is_fp8_bf16 else d
+        )
         if not 0.0 <= d.p < 1.0:
             reasons.append("dropout probability must be in [0, 1)")
 

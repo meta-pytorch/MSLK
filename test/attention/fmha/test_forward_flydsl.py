@@ -196,6 +196,34 @@ def test_forward_flydsl_fp8_declines(monkeypatch):
     assert "dropout" in reasons(q, q, q, p=0.1)
     assert "partial" in reasons(q, q, q, is_partial=True)
     assert "always bf16" in reasons(q, q, q, output_dtype=_FP8)
+    # Asking for what the kernel does anyway (its scale, bf16 output) is served.
+    default = fmha.memory_efficient_attention_forward(q, q, q)
+    for kw in (
+        dict(scale=128**-0.5),
+        dict(scale=1 / math.sqrt(128)),
+        dict(output_dtype=torch.bfloat16),
+    ):
+        assert reasons(q, q, q, **kw) == ""
+        out = fmha.memory_efficient_attention_forward(q, q, q, **kw)
+        torch.testing.assert_close(out, default, atol=0, rtol=0)
+    # The launcher passes int32 sizes. Expanded (stride-0) KV costs no memory.
+    q1 = _scaled(x[:1, :1])
+    kv_big = _scaled(x[:1, :1].expand(1, 2**22, 4, 128))
+    assert "2^31 elements" in reasons(q1, kv_big, kv_big)
+    from mslk.attention.flydsl import flydsl_flash_attn_func
+
+    one = torch.ones(1, device="cuda")
+    with pytest.raises(ValueError, match="2\\^31 elements"):
+        flydsl_flash_attn_func(
+            *(t.unpack()[0] for t in (q1, kv_big, kv_big)),
+            q_descale=one,
+            k_descale=one,
+            v_descale=one,
+        )
+    # Broadcast GQA heads are dropped before launch, so they do not count.
+    q5 = _scaled(x[:1, :1].reshape(1, 1, 1, 4, 128))
+    kv5 = _scaled(x[:1, :1, :1, None].expand(1, 2**23, 1, 4, 128))
+    assert kv5.numel() >= 2**31 and reasons(q5, kv5, kv5) == ""
     qv = _scaled(x.reshape(1, 128, 4, 128))
     varlen = fmha.attn_bias.BlockDiagonalMask.from_seqlens([64, 64])
     assert "dense only" in reasons(qv, qv, qv, attn_bias=varlen)
@@ -226,6 +254,13 @@ def test_forward_flydsl_fp8_declines(monkeypatch):
     # Callers that ask for a context outright must fail loudly: there is no LSE.
     with pytest.raises(NotImplementedError, match="inference-only"):
         flydsl.FwOp.apply(fmha.Inputs(q, q, q), needs_gradient=True)
+    # A ScaledTensor never requires grad, so dispatch itself must decline flydsl.
+    with pytest.raises(NotImplementedError, match="No operator found(.|\n)*inference"):
+        _dispatch_fw(fmha.Inputs(q, q, q), True)
+    # BMK -> BMHK conversion would return plain fp8 without the descale.
+    q3 = _scaled(x[:, :, 0].contiguous())
+    with pytest.raises(ValueError, match="not BMK"):
+        fmha.memory_efficient_attention_forward(q3, q3, q3)
 
 
 @rocm_only
