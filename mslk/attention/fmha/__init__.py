@@ -340,6 +340,13 @@ def memory_efficient_attention(
     )
 
 
+def _torch_wrapper_output_dtype(query: torch.Tensor) -> torch.dtype:
+    # fp8 attention writes bf16 (flash3, flydsl) but triton_splitk writes fp8,
+    # and the fake impl sees neither the op dispatch picks nor whether the
+    # input is a ScaledTensor. So the custom ops promise bf16 for any fp8 query.
+    return torch.bfloat16 if query.dtype == torch.float8_e4m3fn else query.dtype
+
+
 torch.library.define(
     "mslk::memory_efficient_attention_forward",
     "(Tensor q, Tensor k, Tensor v, Tensor? b = None, float? p = 0.0, "
@@ -355,7 +362,7 @@ def _memory_efficient_attention_forward_torch_wrapper_meta(
     p: float = 0.0,
     scale: Optional[float] = None,
 ):
-    return torch.empty_like(query)
+    return torch.empty_like(query, dtype=_torch_wrapper_output_dtype(query))
 
 
 torch.library.impl(
@@ -392,7 +399,7 @@ def _memory_efficient_attention_forward_torch_wrapper(
         attn_bias,
         p,
         scale,
-    )
+    ).to(_torch_wrapper_output_dtype(query))
 
 
 torch.library.impl(
@@ -417,7 +424,7 @@ def _memory_efficient_attention_forward_torch_wrapper_with_bias_meta(
     p: float = 0.0,
     scale: Optional[float] = None,
 ):
-    return torch.empty_like(query)
+    return torch.empty_like(query, dtype=_torch_wrapper_output_dtype(query))
 
 
 torch.library.impl(
@@ -456,7 +463,7 @@ def _memory_efficient_attention_forward_torch_wrapper_with_bias(
         attn_bias,
         p,
         scale,
-    )
+    ).to(_torch_wrapper_output_dtype(query))
 
 
 torch.library.impl(
