@@ -213,19 +213,48 @@ def test_index_dtypes(index_dtype, kernel):
     assert_hstu_close(out, ref, "silu")
 
 
+@pytest.mark.parametrize("layout", ["packed", "k_broadcast", "v_broadcast"])
 @pytest.mark.parametrize("kernel", KERNELS)
-def test_strided_views(kernel):
+def test_strided_views(kernel, layout):
     """q, k and v slices of one packed qkv tensor, so token strides differ
-    from the head-dim extent."""
+    from the head-dim extent; or K or V broadcast over tokens (stride 0)."""
     base = _inputs(5, 150, seed=8)
     total, heads, dim = base["q"].shape
-    qkv = torch.rand(total, heads, 3 * dim + 16, device=_CUDA, dtype=torch.bfloat16)
     inputs = dict(base)
-    inputs["q"] = qkv[:, :, :dim]
-    inputs["k"] = qkv[:, :, dim : 2 * dim]
-    inputs["v"] = qkv[:, :, 2 * dim + 16 :]
+    if layout == "packed":
+        qkv = torch.rand(total, heads, 3 * dim + 16, device=_CUDA, dtype=torch.bfloat16)
+        inputs["q"] = qkv[:, :, :dim]
+        inputs["k"] = qkv[:, :, dim : 2 * dim]
+        inputs["v"] = qkv[:, :, 2 * dim + 16 :]
+    else:
+        name = layout[0]
+        inputs[name] = base[name][:1].expand(total, heads, dim)
     out, ref = _run(inputs, kernel=kernel, max_attn_len=20)
     assert_hstu_close(out, ref, "silu")
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+def test_silu_m_is_zero(kernel):
+    """M is zeros for SiLU heads, as from the reference and AITER."""
+    from mslk.attention.flydsl.hstu.ragged_fwd import hstu_ragged_fwd
+
+    inputs = _inputs(3, 300, seed=13)
+    total, heads, _ = inputs["q"].shape
+    # Leave non-finite values in the allocator's free block M would reuse.
+    torch.full((total, heads), float("nan"), device=_CUDA)
+    _skip_if_declined(kernel, inputs)
+    _, m = hstu_ragged_fwd(
+        **inputs,
+        invalid_attn_mask_type="lower_triangular",
+        num_targets=None,
+        attn_scale=None,
+        max_attn_len=0,
+        contextual_seq_len=0,
+        full_attn_size=0,
+        kernel=kernel,
+    )
+    assert m.shape == (total, heads)
+    assert bool((m == 0).all())
 
 
 @pytest.mark.parametrize("kernel", KERNELS)
