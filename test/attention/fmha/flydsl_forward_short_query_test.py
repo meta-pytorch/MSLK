@@ -23,6 +23,30 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _is_gfx950():
+    return "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
+
+
+@pytest.fixture
+def builds(monkeypatch):
+    """Records the keyword arguments of the varlen-light and dense builds."""
+    from mslk.attention.flydsl import flash_attn_interface as fai
+
+    calls = {"varlen_light": [], "dense": []}
+    for name, key in (
+        ("_build_varlen_light", "varlen_light"),
+        ("_build_dense", "dense"),
+    ):
+        build = getattr(fai, name)
+
+        def spy(*args, _build=build, _key=key, **kwargs):
+            calls[_key].append(kwargs)
+            return _build(*args, **kwargs)
+
+        monkeypatch.setattr(fai, name, spy)
+    return calls
+
+
 @rocm_only
 @pytest.mark.parametrize("seq_len", [64, 128])
 @pytest.mark.parametrize("K", [96, 128])
@@ -75,7 +99,7 @@ def test_forward_flydsl_short_query_cross(K, batch, seq_len_q, seq_len_kv):
 
 @rocm_only
 @pytest.mark.parametrize("causal", [False, True])
-def test_forward_flydsl_short_query_varlen_many_sequences(causal):
+def test_forward_flydsl_short_query_varlen_many_sequences(builds, causal):
     """Packed short sequences with enough (sequence, head) pairs for the
     narrow KV tile at D=128."""
     from mslk.attention import fmha
@@ -96,10 +120,83 @@ def test_forward_flydsl_short_query_varlen_many_sequences(causal):
         for _ in range(2)
     )
     out = fmha.memory_efficient_attention_forward(q, k, v, bias, op=flydsl.FwOp)
+    if _is_gfx950():
+        assert [c["narrow_kv_tile"] for c in builds["varlen_light"]] == [True]
     mask = bias.materialize(
         (H, sum(q_lens), sum(kv_lens)), device="cuda", dtype=torch.float32
     )
     ref = torch.nn.functional.scaled_dot_product_attention(
         *(t.float().transpose(1, 2) for t in (q, k, v)), attn_mask=mask
+    ).transpose(1, 2)
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@rocm_only
+@pytest.mark.parametrize("K,num_seqs", [(128, 2000), (256, 64)])
+def test_forward_flydsl_short_query_varlen_dropout(builds, K, num_seqs):
+    """Varlen dropout with short queries runs off the narrow KV tile (which
+    has no dropout) and matches dense dropout on the same sequences: both key
+    the mask by (sequence, head, row, column)."""
+    from mslk.attention import fmha
+    from mslk.attention.fmha.attn_bias import BlockDiagonalMask
+
+    if not _is_gfx950():
+        pytest.skip("the narrow KV tile is gfx950-only")
+    torch.manual_seed(0)
+    H, S, p = 4, 16, 0.3
+    q, k, v = (
+        torch.randn(num_seqs, S, H, K, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    bias = BlockDiagonalMask.from_seqlens([S] * num_seqs)
+    rng = torch.cuda.get_rng_state()
+    out = fmha.memory_efficient_attention_forward(
+        *(t.reshape(1, -1, H, K) for t in (q, k, v)), bias, p=p, op=flydsl.FwOp
+    )
+    assert [c["narrow_kv_tile"] for c in builds["varlen_light"]] == [False]
+    torch.cuda.set_rng_state(rng)
+    ref = fmha.memory_efficient_attention_forward(q, k, v, p=p, op=flydsl.FwOp)
+    assert out.isfinite().all()
+    torch.testing.assert_close(
+        out.reshape(ref.shape).float(), ref.float(), atol=2e-2, rtol=2e-2
+    )
+
+
+@rocm_only
+@pytest.mark.parametrize(
+    "batch,seq_len_kv,narrow,splits",
+    # One narrow round; a narrow grid ending in a short tail, split in two.
+    [(600, 333, True, 1), (1100, 512, False, 2)],
+)
+def test_forward_flydsl_short_query_cross_path(
+    builds, batch, seq_len_kv, narrow, splits
+):
+    """D=256 short-query cross attention takes the narrow KV tile unsplit, or
+    the dense kernel split along KV where the narrow grid would end in a
+    short extra round."""
+    from mslk.attention import fmha
+    from mslk.attention.flydsl.flash_attn_interface import short_q_kv_splits
+
+    if not _is_gfx950():
+        pytest.skip("the narrow KV tile is gfx950-only")
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the expected grid rounds assume 256 CUs")
+    K, seq_len_q = 256, 16
+    torch.manual_seed(0)
+    q = torch.randn(batch, seq_len_q, 1, K, device="cuda", dtype=torch.bfloat16)
+    k, v = (
+        torch.randn(batch, seq_len_kv, 1, K, device="cuda", dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+    assert short_q_kv_splits(batch, 1, seq_len_q, seq_len_kv, K, q.device) == splits
+    out = fmha.memory_efficient_attention_forward(q, k, v, op=flydsl.FwOp)
+    if narrow:
+        assert [c["narrow_kv_tile"] for c in builds["varlen_light"]] == [True]
+        assert not builds["dense"]
+    else:
+        assert [c["num_kv_splits"] for c in builds["dense"]] == [splits]
+        assert not builds["varlen_light"]
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        *(t.float().transpose(1, 2) for t in (q, k, v))
     ).transpose(1, 2)
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)

@@ -150,6 +150,22 @@ def _in_layout(t: torch.Tensor, layout: str) -> torch.Tensor:
     return t.transpose(1, 2).contiguous().transpose(1, 2)
 
 
+def test_fold_heads_counts_copies():
+    from mslk.attention.sdpa._ops import _fold_heads
+
+    B, H, L, E = 2, 3, 5, 8
+    bhld = torch.empty(B, H, L, E)
+    blhd = torch.empty(B, L, H, E).transpose(1, 2)
+    # [B, H, L, E] strides, but every other element along E: both layouts copy.
+    spread = torch.empty(2 * B * H * L * E).as_strided(
+        (B, H, L, E), (H * L * E, L * E, E, 2)
+    )
+    assert _fold_heads(bhld, bhld, bhld)
+    assert not _fold_heads(blhd, blhd, blhd)
+    assert _fold_heads(bhld, bhld, blhd)
+    assert not _fold_heads(spread, spread, blhd)
+
+
 @skip_no_cuda
 class TestSdpaLayouts:
     @pytest.mark.parametrize("qkv_layout", ["bhld", "blhd"])

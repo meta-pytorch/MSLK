@@ -2606,12 +2606,16 @@ def flydsl_flash_attn_func(
                 )
             if _prefer_light:
                 _vl_bm = 32 if Sq <= 32 else 64
-                _vl_narrow = kv_seqstart is None and _narrow_kv_tile(
-                    D,
-                    Sq,
-                    int(max_seqlen_kv) if cross else Sq,
-                    B * H,
-                    q.device,
+                _vl_narrow = (
+                    kv_seqstart is None
+                    and dropout_seed is None
+                    and _narrow_kv_tile(
+                        D,
+                        Sq,
+                        int(max_seqlen_kv) if cross else Sq,
+                        B * H,
+                        q.device,
+                    )
                 )
                 _vl_fwgs = _vl_bm * 2
                 exe = _build_varlen_light(
