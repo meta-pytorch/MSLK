@@ -17,7 +17,7 @@ import mslk.quantize  # noqa: F401
 import torch
 import triton  # noqa: F401
 from mslk.aiter.common import is_aiter_available, is_aiter_enabled
-from mslk.aiter.routing import force_backend, OpRouting
+from mslk.aiter.routing import device_key, force_backend, OpRouting
 from mslk.flydsl.common import (
     flydsl_version,
     is_flydsl_version_at_least,
@@ -28,6 +28,7 @@ from mslk.gemm.dispatch import (
     f8f8f16_rowwise_preshuffle as f8f8f16_rowwise_preshuffle_dispatch,
 )
 from mslk.gemm.dispatch.f4f4bf16 import OP as F4F4BF16_OP, ROUTING as F4F4BF16_ROUTING
+from mslk.gemm.dispatch.fp8_rowwise import ROUTINGS as FP8_ROWWISE_ROUTINGS
 from mslk.quantize.triton.fp4_quantize import (
     _to_blocked,
     calculate_group_max,
@@ -4288,6 +4289,20 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
         )
 
 
+# Shapes that the FP8 rowwise ops' tuning table routes to each aiter backend on
+# gfx950, so that the ops' tests cover aiter's kernels as well as MSLK's.
+_FP8_ROWWISE_AITER_SHAPES: dict[tuple[int, int, int], str] = {
+    (1, 1280, 8192): "aiter_triton",
+    (3, 2112, 7168): "aiter_triton",
+    (8192, 1280, 8192): "aiter_ck",
+}
+# The same for f8f8bf16_rowwise_out, which has its own table.
+_FP8_ROWWISE_OUT_AITER_SHAPES: dict[tuple[int, int, int], str] = {
+    (1, 1280, 8192): "aiter_triton",
+    (2, 2112, 7168): "aiter_triton",
+}
+
+
 @skipUnlessRocm()
 @skipUnlessGfxArch("gfx942", "gfx950")
 @unittest.skipUnless(
@@ -4318,11 +4333,56 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         out = xq.float() @ wq.float().transpose(-1, -2)
         return out * x_scale[..., None] * w_scale[..., None, :]
 
+    def _run_routed(
+        self,
+        op: str,
+        backend: str,
+        args: tuple[object, ...],
+        expected: Optional[str],
+        shapes: str,
+    ) -> object:
+        """Runs ``op`` on ``args`` on ``backend``, or as its routing chooses
+        for "default", in which case the routing must choose ``expected``
+        (an aiter backend, or None to not check), as listed in ``shapes``."""
+        with (
+            force_backend(op, backend)
+            if backend != "default"
+            else contextlib.nullcontext()
+        ):
+            result = getattr(torch.ops.mslk, op)(*args)
+        # The tables cover gfx950 only; elsewhere MSLK's kernel serves every shape.
+        if (
+            backend == "default"
+            and expected
+            and device_key(torch.cuda.current_device()) == ("gfx950", 256)
+            and is_aiter_enabled(op)
+        ):
+            self.assertEqual(
+                FP8_ROWWISE_ROUTINGS[op].backend_for(*args),
+                expected,
+                "the tuning table no longer routes this shape to that aiter "
+                f"backend; replace it in {shapes} with one it does",
+            )
+        return result
+
     @parameterized.expand(
         [
-            (M, N, K, op, dtype)
+            (op, rank)
+            for op in ("f8f8bf16_rowwise", "f8f8f16_rowwise")
+            for rank in (0, 1)
+        ]
+    )
+    def test_rejects_malformed_weights(self, op: str, rank: int) -> None:
+        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
+        wq = wq[0, 0] if rank == 0 else wq.flatten()
+        with self.assertRaisesRegex(RuntimeError, "WQ must be"):
+            getattr(torch.ops.mslk, op)(xq, wq, x_scale, w_scale)
+
+    @parameterized.expand(
+        [
+            (M, N, K, op, dtype, backend)
             # All but the first two stop mid-tile in N and/or K; the last four
-            # stop mid-load or mid-store too.
+            # stop mid-load or mid-store too. Then the shapes routed to aiter.
             for M, N, K in [
                 (1, 4096, 4096),
                 (300, 2048, 7168),
@@ -4331,26 +4391,51 @@ class FlyDSLRowwiseTest(unittest.TestCase):
                 (16, 1028, 514),
                 (3, 100, 8),
                 (16, 7, 33),
+                *_FP8_ROWWISE_AITER_SHAPES,
             ]
             for op, dtype in [
                 ("f8f8bf16_rowwise", torch.bfloat16),
                 ("f8f8f16_rowwise", torch.float16),
             ]
+            # "default" uses the op's routing, which sends the shapes in its
+            # tuning table to aiter or MSLK's kernel; "mslk" forces MSLK's
+            # kernel, the fallback, on every shape.
+            for backend in ("default", "mslk")
         ]
     )
-    def test_gemm(self, M: int, N: int, K: int, op: str, dtype: torch.dtype) -> None:
+    def test_gemm(
+        self, M: int, N: int, K: int, op: str, dtype: torch.dtype, backend: str
+    ) -> None:
         xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
-        out = getattr(torch.ops.mslk, op)(xq, wq, x_scale, w_scale)
+        out = self._run_routed(
+            op,
+            backend,
+            (xq, wq, x_scale, w_scale),
+            _FP8_ROWWISE_AITER_SHAPES.get((M, N, K)),
+            "_FP8_ROWWISE_AITER_SHAPES",
+        )
         self.assertEqual(out.dtype, dtype)
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
 
-    def test_out(self) -> None:
-        xq, wq, x_scale, w_scale = self._quantized(33, 1104, n=1040)
-        out = torch.full(
-            (33, 1040), float("nan"), dtype=torch.bfloat16, device=self.device
+    @parameterized.expand(
+        [
+            (M, N, K, backend)
+            for M, N, K in [(33, 1040, 1104), *_FP8_ROWWISE_OUT_AITER_SHAPES]
+            for backend in ("default", "mslk")
+        ]
+    )
+    def test_out(self, M: int, N: int, K: int, backend: str) -> None:
+        op = "f8f8bf16_rowwise_out"
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
+        out = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device=self.device)
+        self._run_routed(
+            op,
+            backend,
+            (xq, wq, x_scale, w_scale, out),
+            _FP8_ROWWISE_OUT_AITER_SHAPES.get((M, N, K)),
+            "_FP8_ROWWISE_OUT_AITER_SHAPES",
         )
-        torch.ops.mslk.f8f8bf16_rowwise_out(xq, wq, x_scale, w_scale, out)
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
 
@@ -4439,10 +4524,14 @@ class FlyDSLRowwiseTest(unittest.TestCase):
             getattr(torch.ops.mslk, op), inputs, test_utils=("test_faketensor",)
         )
 
-    def test_rejects_what_ck_rejects(self) -> None:
+    # The second shape is one the tuning table routes to aiter, so that the
+    # routing's acceptance check is held to the same rules as MSLK's kernel.
+    @parameterized.expand([((16, 256, 512),), (next(iter(_FP8_ROWWISE_AITER_SHAPES)),)])
+    def test_rejects_what_ck_rejects(self, shape: tuple[int, int, int]) -> None:
+        M, N, K = shape
         op = torch.ops.mslk.f8f8bf16_rowwise
-        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
-        bias = torch.zeros(256, dtype=torch.bfloat16, device=self.device)
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
+        bias = torch.zeros(N, dtype=torch.bfloat16, device=self.device)
         with self.assertRaisesRegex(RuntimeError, "fused bias"):
             op(xq, wq, x_scale, w_scale, bias)
         with self.assertRaisesRegex(RuntimeError, "fused bias"):
@@ -4458,11 +4547,16 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "float8|dtype"):
             op(xq.float(), wq.float(), x_scale, w_scale)
 
+    @parameterized.expand([((16, 256, 512),), (next(iter(_FP8_ROWWISE_AITER_SHAPES)),)])
     @skipUnlessGfxArch("gfx950")
-    def test_fnuz_on_gfx950_names_the_override(self) -> None:
+    def test_fnuz_on_gfx950_names_the_override(
+        self, shape: tuple[int, int, int]
+    ) -> None:
         # MSLK_ROCM_FORCE_FP8FNUZ_TYPE makes MSLK's quantizers emit fnuz on
-        # gfx950, whose kernels read OCP FP8; the error has to say so.
-        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
+        # gfx950, whose kernels read OCP FP8; the error has to say so. The
+        # second shape is one the tuning table routes to aiter.
+        M, N, K = shape
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
         fnuz = torch.float8_e4m3fnuz
         xq, wq = xq.view(torch.int8).view(fnuz), wq.view(torch.int8).view(fnuz)
         with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):

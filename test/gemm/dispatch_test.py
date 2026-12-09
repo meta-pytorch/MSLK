@@ -19,11 +19,12 @@ from unittest import mock
 import mslk.gemm  # noqa: F401
 import torch
 from mslk.aiter.common import is_aiter_enabled
-from mslk.aiter.routing import device_key, OpRouting
+from mslk.aiter.routing import device_key, MSLK, OpRouting
 from mslk.gemm.dispatch import (
     f4f4bf16,
     f8f8bf16_rowwise_preshuffle,
     f8f8f16_rowwise_preshuffle,
+    fp8_rowwise,
 )
 from mslk.quantize.shuffle import preshuffle_b_mfma
 from mslk.quantize.triton.fp4_quantize import triton_quantize_mx4_unpack
@@ -56,6 +57,23 @@ def _rowwise_preshuffle_args(row: Dict[str, str]) -> Args:
     return (xq, preshuffle_b_mfma(wq), x_scale, w_scale), {}
 
 
+def _fp8_rowwise_args(row: Dict[str, str]) -> Args:
+    M, N, K = int(row["M_max"]), int(row["N"]), int(row["K"])
+    xq, x_scale = quantize_fp8_row(
+        torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    )
+    wq, w_scale = quantize_fp8_row(
+        torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
+    )
+    return (xq, wq, x_scale, w_scale), {}
+
+
+def _fp8_rowwise_out_args(row: Dict[str, str]) -> Args:
+    (xq, wq, x_scale, w_scale), _ = _fp8_rowwise_args(row)
+    out = torch.empty(xq.shape[0], wq.shape[0], device="cuda", dtype=torch.bfloat16)
+    return (xq, wq, x_scale, w_scale, out), {}
+
+
 # (name, routing, the registered op, arguments for a table row)
 CASES: List[Tuple[str, OpRouting, Callable[..., Any], Callable[..., Args]]] = [
     (
@@ -75,6 +93,16 @@ CASES: List[Tuple[str, OpRouting, Callable[..., Any], Callable[..., Args]]] = [
         f8f8f16_rowwise_preshuffle.ROUTING,
         lambda *a, **kw: torch.ops.mslk.f8f8f16_rowwise_preshuffle(*a, **kw),
         _rowwise_preshuffle_args,
+    ),
+    *(
+        (
+            op,
+            fp8_rowwise.ROUTINGS[op],
+            # Looked up on call: f8f8f16_rowwise is only defined on ROCm.
+            lambda *a, _op=op, **kw: getattr(torch.ops.mslk, _op)(*a, **kw),
+            _fp8_rowwise_out_args if op == fp8_rowwise.OUT_OP else _fp8_rowwise_args,
+        )
+        for op in fp8_rowwise.ROUTINGS
     ),
 ]
 
@@ -105,6 +133,8 @@ class DispatchTest(unittest.TestCase):
         if not cheapest:
             self.skipTest(f"no tuning-table rows for {gfx} with {cu_num} CUs")
         for expected, row in cheapest.items():
+            if not is_aiter_enabled(routing.op):
+                expected = MSLK
             args, kwargs = make_args(row)
             spies = {b: mock.Mock(wraps=fn) for b, fn in routing.backends.items()}
             with mock.patch.dict(routing.backends, spies):

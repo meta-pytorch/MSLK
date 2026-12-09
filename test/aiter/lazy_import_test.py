@@ -39,6 +39,8 @@ class LazyAiterImportTest(unittest.TestCase):
             "mslk.attention.fmha",
             "mslk.attention.aiter.fmha",
             "mslk.attention.dispatch.fmha",
+            "mslk.gemm.aiter.fp8_rowwise",
+            "mslk.gemm.dispatch.fp8_rowwise",
         ):
             imported = importlib.import_module(module)
             if module == "mslk.attention.dispatch.paged_attention_decode_fp8":

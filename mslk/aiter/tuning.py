@@ -63,6 +63,7 @@ import traceback
 import zlib
 from concurrent.futures import as_completed, ProcessPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
@@ -460,8 +461,22 @@ def _describe(tuner: OpTuner, result: ShapeResult) -> str:
     return f"{shape} | " + ", ".join(parts) + f" -> {result.backend or 'none'}"
 
 
+def default_tune_file(source_file: str, filename: str) -> str | None:
+    source_root = Path(source_file).resolve().parents[2]
+    table = source_root / "mslk" / "gemm" / "dispatch" / "tables" / filename
+    if table.parent.is_dir():
+        return str(table)
+    cwd = Path.cwd()
+    for ancestor in (cwd, *cwd.parents):
+        for root in (ancestor, ancestor / "mslk", ancestor / "fbcode" / "mslk"):
+            table = root / "mslk" / "gemm" / "dispatch" / "tables" / filename
+            if (root / "bench" / "aiter").is_dir() and table.parent.is_dir():
+                return str(table)
+    return None
+
+
 def build_parser(
-    tuner: OpTuner, untune_file: str, tune_file: str
+    tuner: OpTuner, untune_file: str, tune_file: str | None
 ) -> argparse.ArgumentParser:
     # Flag names follow aiter's tuners (aiter/utility/base_tuner.py) where the
     # meaning is the same.
@@ -469,10 +484,17 @@ def build_parser(
         description=f"Tune which backend serves mslk::{tuner.op}, per shape."
     )
     parser.add_argument(
-        "-i", "--untune_file", default=untune_file, help="shapes to tune"
+        "-i",
+        "--untune_file",
+        default=untune_file,
+        help="shapes to tune (default: %(default)s)",
     )
     parser.add_argument(
-        "-o", "--tune_file", default=tune_file, help="tuning table to update"
+        "-o",
+        "--tune_file",
+        default=tune_file,
+        required=tune_file is None,
+        help="table to update (required outside a checkout; default: %(default)s)",
     )
     parser.add_argument(
         "-o2", "--profile_file", default="", help="append every candidate's result here"
@@ -507,7 +529,7 @@ def build_parser(
     return parser
 
 
-def main(tuner: OpTuner, untune_file: str, tune_file: str) -> None:
+def main(tuner: OpTuner, untune_file: str, tune_file: str | None) -> None:
     """Run the tuning described in the module docstring for ``tuner``."""
     args = build_parser(tuner, untune_file, tune_file).parse_args()
     columns = tuner.table_columns()
