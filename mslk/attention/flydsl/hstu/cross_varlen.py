@@ -37,6 +37,7 @@ _LN2: float = math.log(2.0)
 _HEAD_DIM_MAX: int = 256
 _CAUSAL_NONE: int = 0
 _CAUSAL_BOTTOM_RIGHT: int = 2
+_DESCRIPTOR_BYTES: int = 1 << 32  # one buffer descriptor
 
 
 def _arch(device: torch.device) -> str:
@@ -81,6 +82,9 @@ def supports(
         and seq_offsets_q is not None
         and q.shape[0] > 0
         and k.shape[0] > 0
+        # The kernels take the row max before scaling, and divide by alpha.
+        and kwargs.get("alpha", 1.0) > 0
+        and _sequences_fit(q, k, value, max_seq_len, max_q_len)
     )
     if accepted and "dout" in kwargs:
         accepted = kwargs.get("M") is not None and kwargs.get("Out") is not None
@@ -89,6 +93,27 @@ def supports(
     from mslk.flydsl.common import is_flydsl_available
 
     return is_flydsl_available()
+
+
+def _sequences_fit(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    value: torch.Tensor,
+    max_seq_len: int,
+    max_q_len: Optional[int],
+) -> bool:
+    """The kernels reach each sequence through one buffer descriptor, so one
+    sequence's K and V (``max_seq_len`` rows), and Q and the output
+    (``max_q_len`` rows), must each stay under 4 GiB."""
+    if max_q_len is None:
+        return True
+    per_sequence = (
+        max_seq_len * k.stride(0) * k.element_size(),
+        max_seq_len * value.stride(0) * value.element_size(),
+        max_q_len * q.stride(0) * q.element_size(),
+        max_q_len * q.shape[1] * value.shape[2] * q.element_size(),
+    )
+    return max(per_sequence) < _DESCRIPTOR_BYTES
 
 
 def backward_fits(
