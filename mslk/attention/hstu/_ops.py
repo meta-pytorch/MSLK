@@ -208,7 +208,7 @@ _lib.define(
     "int max_seq_len, float alpha, "
     "Tensor q, Tensor k, Tensor? v, "
     "Tensor seq_offsets, Tensor seq_offsets_q, "
-    "int max_q_len, Tensor? attn_scale, int G, "
+    "int max_q_len, Tensor attn_scale, int G, "
     "bool shared_kv=False, int num_softmax_heads=0, "
     'bool enable_tma=True, str truncate_method="none", '
     "Tensor? num_targets=None, bool causal=False"
@@ -222,7 +222,7 @@ _lib.define(
     "hstu_cross_bwd("
     "Tensor dout, "
     "Tensor q, Tensor k, Tensor? v, "
-    "Tensor seq_offsets, Tensor? attn_scale, "
+    "Tensor seq_offsets, Tensor attn_scale, "
     "int max_seq_len, float alpha, "
     "int? max_q_len, Tensor? seq_offsets_q, "
     "Tensor? num_targets, "
@@ -250,7 +250,7 @@ def _hstu_cross_fwd(
     seq_offsets: torch.Tensor,
     seq_offsets_q: torch.Tensor,
     max_q_len: int,
-    attn_scale: Optional[torch.Tensor],
+    attn_scale: torch.Tensor,
     G: int,
     shared_kv: bool = False,
     num_softmax_heads: int = 0,
@@ -273,7 +273,7 @@ def _hstu_cross_fwd_fake(
     seq_offsets: torch.Tensor,
     seq_offsets_q: torch.Tensor,
     max_q_len: int,
-    attn_scale: Optional[torch.Tensor],
+    attn_scale: torch.Tensor,
     G: int,
     shared_kv: bool = False,
     num_softmax_heads: int = 0,
@@ -294,7 +294,7 @@ def _hstu_cross_bwd(
     k: torch.Tensor,
     v: Optional[torch.Tensor],
     seq_offsets: torch.Tensor,
-    attn_scale: Optional[torch.Tensor],
+    attn_scale: torch.Tensor,
     max_seq_len: int,
     alpha: float,
     max_q_len: Optional[int],
@@ -321,7 +321,7 @@ def _hstu_cross_bwd_fake(
     k: torch.Tensor,
     v: Optional[torch.Tensor],
     seq_offsets: torch.Tensor,
-    attn_scale: Optional[torch.Tensor],
+    attn_scale: torch.Tensor,
     max_seq_len: int,
     alpha: float,
     max_q_len: Optional[int],
