@@ -23,6 +23,7 @@ from . import (
     flydsl,
     flydsl_decoder,
     flydsl_splitk,
+    rocm_aiter,
     triton_splitk,
 )
 from .attn_bias import (
@@ -60,6 +61,7 @@ MemoryEfficientAttentionFlashMtiaAttentionOp = (flash_mtia.FwOp, flash_mtia.BwOp
 MemoryEfficientAttentionCkOp = (ck.FwOp, ck.BwOp)
 MemoryEfficientAttentionCkTileOp = (ck_tile.FwOp, ck_tile.BwOp)
 MemoryEfficientAttentionFlyDSLOp = (flydsl.FwOp, flydsl.BwOp)
+MemoryEfficientAttentionAiterOp = (rocm_aiter.FwOp, rocm_aiter.BwOp)
 MemoryEfficientAttentionFlyDSLDecoderOp = (flydsl_decoder.FwOp, ck.BwOp)
 MemoryEfficientAttentionSplitKFlyDSLOp = (flydsl_splitk.FwOp, ck.BwOp)
 MemoryEfficientAttentionCuteFlashAttentionOp = (
@@ -966,6 +968,8 @@ ALL_FW_OPS: List[Type[AttentionFwOpBase]] = [
     flydsl.FwOp,
     triton_splitk.FwOp,
 ]
+if torch.version.hip:
+    ALL_FW_OPS.extend([rocm_aiter.FwOp, ck_tile.FwOp])
 
 ALL_BW_OPS: List[Type[AttentionBwOpBase]] = [
     cutlass.BwOp if torch.version.cuda else ck.BwOp,
@@ -975,8 +979,7 @@ ALL_BW_OPS: List[Type[AttentionBwOpBase]] = [
     flash3.BwOp,
 ]
 if torch.version.hip:
-    ALL_FW_OPS.append(ck_tile.FwOp)
-    ALL_BW_OPS.extend([ck_tile.BwOp, flydsl.BwOp])
+    ALL_BW_OPS.extend([ck_tile.BwOp, flydsl.BwOp, rocm_aiter.BwOp])
 
 __all__ = [
     "AttentionBias",
@@ -992,6 +995,7 @@ __all__ = [
     "MemoryEfficientAttentionCkTileOp",
     "MemoryEfficientAttentionFlyDSLDecoderOp",
     "MemoryEfficientAttentionSplitKFlyDSLOp",
+    "MemoryEfficientAttentionAiterOp",
     "MemoryEfficientAttentionFlyDSLOp",
     "ALL_FW_OPS",
     "ALL_BW_OPS",

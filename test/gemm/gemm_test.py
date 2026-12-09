@@ -9,21 +9,26 @@
 import contextlib
 import os
 import unittest
-from math import prod
+from math import prod, sqrt
 from typing import Optional, Union
 
 import mslk.gemm  # noqa: F401
 import mslk.quantize  # noqa: F401
 import torch
 import triton  # noqa: F401
-from mslk.aiter.common import is_aiter_available
-from mslk.aiter.routing import force_backend
+from mslk.aiter.common import is_aiter_available, is_aiter_enabled
+from mslk.aiter.routing import device_key, force_backend, OpRouting
 from mslk.flydsl.common import (
     flydsl_version,
     is_flydsl_version_at_least,
     MIN_FLYDSL_VERSION,
 )
+from mslk.gemm.dispatch import (
+    f8f8bf16_rowwise_preshuffle as f8f8bf16_rowwise_preshuffle_dispatch,
+    f8f8f16_rowwise_preshuffle as f8f8f16_rowwise_preshuffle_dispatch,
+)
 from mslk.gemm.dispatch.f4f4bf16 import OP as F4F4BF16_OP, ROUTING as F4F4BF16_ROUTING
+from mslk.gemm.dispatch.fp8_rowwise import ROUTINGS as FP8_ROWWISE_ROUTINGS
 from mslk.quantize.triton.fp4_quantize import (
     _to_blocked,
     calculate_group_max,
@@ -2234,7 +2239,7 @@ class FP8Int4Tests(unittest.TestCase):
             )
 
 
-@skipUnlessGfxArch("gfx942")
+@skipUnlessGfxArch("gfx942", "gfx950")
 @skipUnlessCudaCapability(9)
 class BF16Tests(unittest.TestCase):
     @classmethod
@@ -2420,7 +2425,6 @@ class BF16Tests(unittest.TestCase):
             dtype=dtype,
             device=torch.accelerator.current_accelerator(),
         )
-        # ROCm grad kernel requires every non-empty group to have >= 8 rows.
         m_sizes = BF16Tests.generate_random_splits(G, M, min_group_size=8)
 
         sm_margin = 0
@@ -2467,6 +2471,49 @@ class BF16Tests(unittest.TestCase):
         torch.testing.assert_close(
             y_half_preallocated, ref_y_half, atol=1e-3, rtol=1.6e-2
         )
+
+    @skipUnlessRocm()
+    @parameterized.expand(
+        [
+            ([1, 0, 3, 2, 7, 5, 6, 4], 256, 128),  # groups smaller than a tile
+            ([0, 1, 0, 9, 1, 33, 7], 512, 2048),
+            ([5], 2880, 5760),
+            ([300, 0, 129, 64], 1024, 2080),  # K not a multiple of the K tiles
+        ]
+    )
+    def test_grouped_gemm_dgrad_any_group_size_in_cuda_graph(
+        self, sizes: list[int], N: int, K: int
+    ) -> None:
+        torch.manual_seed(hash((tuple(sizes), N, K)))
+        G, M = len(sizes), sum(sizes)
+        m_sizes = torch.tensor(sizes, dtype=torch.int64, device=self.device)
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=self.device)
+        w = torch.randn((G, K, N), dtype=torch.bfloat16, device=self.device)
+        out = torch.full(
+            (M * N,), float("nan"), dtype=torch.bfloat16, device=self.device
+        )
+
+        def run() -> torch.Tensor:
+            return torch.ops.mslk.bf16bf16bf16_grouped_grad(
+                x, w.permute(0, 2, 1), m_sizes, out
+            )
+
+        run()  # autotune and compile before capturing
+        out.fill_(float("nan"))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = run()
+        graph.replay()
+
+        expected = torch.empty((M, N), dtype=torch.float32, device=self.device)
+        start = 0
+        for g, size in enumerate(sizes):
+            # The op's W[g] is w[g].T, so X[g] @ W[g].T is X[g] @ w[g].
+            expected[start : start + size] = (
+                x[start : start + size].float() @ w[g].float()
+            )
+            start += size
+        torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
 
     @parameterized.expand(
         [
@@ -2959,7 +3006,7 @@ class MXFP4Tests(unittest.TestCase):
             and (M, N, K) in _F4F4BF16_AITER_SHAPES
             and torch.version.hip is not None
             and gfx_arch_in(["gfx950"])
-            and is_aiter_available()
+            and is_aiter_enabled(F4F4BF16_OP)
         ):
             self.assertEqual(
                 F4F4BF16_ROUTING.backend_for(aq, bq, a_scale, b_scale),
@@ -3901,6 +3948,22 @@ class FlyDSLPreshuffleBatchedGemmTest(unittest.TestCase):
         torch.testing.assert_close(out, ref, atol=1.0, rtol=0.1)
 
 
+_ROWWISE_PRESHUFFLE_ROUTING: dict[str, OpRouting] = {
+    "f8f8bf16_rowwise_preshuffle": f8f8bf16_rowwise_preshuffle_dispatch.ROUTING,
+    "f8f8f16_rowwise_preshuffle": f8f8f16_rowwise_preshuffle_dispatch.ROUTING,
+}
+
+# Shapes that both rowwise preshuffle ops' tuning tables route to aiter on
+# gfx950, so that the ops' tests cover aiter's kernels as well as MSLK's: aiter
+# serves them with its FlyDSL, CK, CK and CK-tile kernels respectively.
+_ROWWISE_PRESHUFFLE_AITER_SHAPES: tuple[tuple[int, int, int], ...] = (
+    (1, 7168, 2048),  # decode
+    (128, 7168, 8192),
+    (1000, 64, 4096),  # narrow N
+    (5000, 2304, 16384),  # prefill, large K
+)
+
+
 @skipUnlessRocm()
 @skipUnlessGfxArch("gfx942", "gfx950")
 @unittest.skipUnless(
@@ -3909,7 +3972,8 @@ class FlyDSLPreshuffleBatchedGemmTest(unittest.TestCase):
 )
 class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
     """Companion of the rowwise_preshuffle mode in ``test_gemm``: the f16 op,
-    shapes the wrapper zero-pads to the kernel's tiles, and the CK contract."""
+    shapes the wrapper zero-pads to the kernel's tiles, the CK contract, and
+    the shapes the ops' tuning tables route to aiter."""
 
     @classmethod
     def setUpClass(cls):
@@ -3930,25 +3994,70 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            (M, N, K, op, dtype)
-            # The first shape fits the kernel's tiles; the others (N % 64 != 0
-            # and/or K % 128 != 0) are valid for the preshuffle layout and get
-            # zero-padded to them.
-            for M, N, K in [(1, 4096, 4096), (33, 1040, 4160), (16, 4096, 4160)]
+            (M, N, K, op, dtype, backend)
+            for M, N, K in (
+                # The first shape fits the kernel's tiles; the next two
+                # (N % 64 != 0 and/or K % 128 != 0) are valid for the preshuffle
+                # layout and get zero-padded to them.
+                (1, 4096, 4096),
+                (33, 1040, 4160),
+                (16, 4096, 4160),
+                (4096, 8192, 8192),  # large M
+                *_ROWWISE_PRESHUFFLE_AITER_SHAPES,
+                (64, 8192, 8192),  # in the tuning tables, routed to MSLK
+            )
             for op, dtype in [
                 ("f8f8bf16_rowwise_preshuffle", torch.bfloat16),
                 ("f8f8f16_rowwise_preshuffle", torch.float16),
             ]
+            # "default" uses the op's routing, which sends the shapes in its
+            # tuning table to aiter or MSLK's kernel; "mslk" forces MSLK's
+            # kernel, the fallback, on every shape; "aiter" forces aiter on
+            # every shape it accepts (MSLK's kernel serves the others), so its
+            # path stays tested whatever the tables route.
+            for backend in ("default", "mslk", "aiter")
         ]
     )
-    def test_gemm(self, M: int, N: int, K: int, op: str, dtype: torch.dtype) -> None:
+    def test_gemm(
+        self, M: int, N: int, K: int, op: str, dtype: torch.dtype, backend: str
+    ) -> None:
         from mslk.quantize.shuffle import preshuffle_b_mfma
 
-        xq, wq, x_scale, w_scale = self._quantized(M, N, K)
-        out = getattr(torch.ops.mslk, op)(xq, preshuffle_b_mfma(wq), x_scale, w_scale)
+        if backend == "aiter" and not is_aiter_available():
+            self.skipTest("requires the pinned aiter")
+        # Checked as the ops' tuning scripts check them. Scaling the weights by
+        # 1/sqrt(K) leaves their FP8 values unchanged (the factor goes into
+        # w_scale) and makes outputs unit-scale at every K, so atol = 1e-3 and
+        # an rtol of one to two output ulps fail a wrong or partial result.
+        x = torch.randn(M, K, dtype=torch.bfloat16, device=self.device)
+        w = torch.randn(N, K, dtype=torch.bfloat16, device=self.device) / sqrt(K)
+        xq, x_scale = quantize_fp8_row(x)
+        wq, w_scale = quantize_fp8_row(w)
+        inputs = (xq, preshuffle_b_mfma(wq), x_scale, w_scale)
+
+        with (
+            force_backend(op, backend)
+            if backend != "default"
+            else contextlib.nullcontext()
+        ):
+            out = getattr(torch.ops.mslk, op)(*inputs)
+            served = _ROWWISE_PRESHUFFLE_ROUTING[op].backend_for(*inputs)
+
         self.assertEqual(out.dtype, dtype)
         ref = self._reference(xq, wq, x_scale, w_scale)
-        torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
+        rtol = 1e-2 if dtype == torch.bfloat16 else 2e-3
+        torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=rtol)
+        if (M, N, K) in _ROWWISE_PRESHUFFLE_AITER_SHAPES:
+            if backend == "default" and is_aiter_enabled(op):
+                self.assertEqual(
+                    served,
+                    "aiter",
+                    "the tuning table no longer routes this shape to aiter; "
+                    "replace it in _ROWWISE_PRESHUFFLE_AITER_SHAPES with one it "
+                    "does",
+                )
+            if backend == "aiter" and is_aiter_available():
+                self.assertEqual(served, "aiter")
 
     def test_padded_weight_follows_inplace_update(self) -> None:
         # The padded weight is cached per weight tensor; an in-place update
@@ -3996,8 +4105,14 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            (leading_shape, op, dtype)
-            for leading_shape in [(), (2, 3, 5)]
+            (leading_shape, N, K, op, dtype)
+            for leading_shape, N, K in [
+                ((), 80, 192),
+                ((2, 3, 5), 80, 192),
+                # In the tuning tables and routed to aiter, which gets XQ's
+                # rows flattened.
+                ((2, 3, 5), 7168, 2048),
+            ]
             for op, dtype in [
                 ("f8f8bf16_rowwise_preshuffle", torch.bfloat16),
                 ("f8f8f16_rowwise_preshuffle", torch.float16),
@@ -4005,24 +4120,73 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
         ]
     )
     def test_leading_dimensions(
-        self, leading_shape: tuple[int, ...], op: str, dtype: torch.dtype
+        self,
+        leading_shape: tuple[int, ...],
+        N: int,
+        K: int,
+        op: str,
+        dtype: torch.dtype,
     ) -> None:
         from mslk.quantize.shuffle import preshuffle_b_mfma
 
-        xq, wq, x_scale, w_scale = self._quantized(prod(leading_shape), 80, 192)
-        xq = xq.view(*leading_shape, 192)
+        xq, wq, x_scale, w_scale = self._quantized(prod(leading_shape), N, K)
+        xq = xq.view(*leading_shape, K)
         x_scale = x_scale.reshape(leading_shape)
         inputs = (xq, preshuffle_b_mfma(wq), x_scale, w_scale)
 
         out = getattr(torch.ops.mslk, op)(*inputs)
 
-        self.assertEqual(out.shape, (*leading_shape, 80))
+        self.assertEqual(out.shape, (*leading_shape, N))
         self.assertEqual(out.dtype, dtype)
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
         torch.library.opcheck(
             getattr(torch.ops.mslk, op), inputs, test_utils=("test_faketensor",)
         )
+        if N == 7168 and is_aiter_enabled(op):
+            self.assertEqual(
+                _ROWWISE_PRESHUFFLE_ROUTING[op].backend_for(*inputs), "aiter"
+            )
+
+    @parameterized.expand(
+        [("f8f8bf16_rowwise_preshuffle",), ("f8f8f16_rowwise_preshuffle",)]
+    )
+    @skipUnlessGfxArch("gfx950")
+    def test_aiter_declines_what_it_does_not_compute_reliably(self, op: str) -> None:
+        # Even forced, aiter does not get: shapes it has no tuned config for,
+        # where its default kernel can raise (33 x 1040 x 4160, 1 x 80 x 192,
+        # K = 64); a shape its configs give one of its 8-wave FlyDSL kernels,
+        # which return wrong elements on some runs (16384 x 3584 x 7168); or
+        # non-contiguous scales. It does get an ordinary call.
+        if not is_aiter_available():
+            self.skipTest("requires the pinned aiter")
+
+        def inputs(M: int, N: int, K: int) -> tuple[torch.Tensor, ...]:
+            return (
+                torch.zeros(M, K, dtype=fp8_e4m3, device=self.device),
+                torch.zeros(N, K, dtype=fp8_e4m3, device=self.device),
+                torch.ones(M, dtype=torch.float32, device=self.device),
+                torch.ones(N, dtype=torch.float32, device=self.device),
+            )
+
+        routing = _ROWWISE_PRESHUFFLE_ROUTING[op]
+        xq, wq, x_scale, w_scale = inputs(16, 7168, 2048)
+        strided_x_scale = torch.ones(16, 2, device=self.device)[:, 0]
+        strided_w_scale = torch.ones(7168, 2, device=self.device)[:, 0]
+        with force_backend(op, "aiter"):
+            for shape in ((33, 1040, 4160), (1, 80, 192), (16, 256, 64)):
+                with self.subTest(shape=shape):
+                    self.assertEqual(routing.backend_for(*inputs(*shape)), "mslk")
+                    # Served by MSLK's kernel instead of raising.
+                    getattr(torch.ops.mslk, op)(*inputs(*shape))
+            self.assertEqual(routing.backend_for(*inputs(16384, 3584, 7168)), "mslk")
+            self.assertEqual(
+                routing.backend_for(xq, wq, strided_x_scale, w_scale), "mslk"
+            )
+            self.assertEqual(
+                routing.backend_for(xq, wq, x_scale, strided_w_scale), "mslk"
+            )
+            self.assertEqual(routing.backend_for(xq, wq, x_scale, w_scale), "aiter")
 
     @parameterized.expand(
         [("f8f8bf16_rowwise_preshuffle",), ("f8f8f16_rowwise_preshuffle",)]
@@ -4125,6 +4289,20 @@ class FlyDSLRowwisePreshuffleTest(unittest.TestCase):
         )
 
 
+# Shapes that the FP8 rowwise ops' tuning table routes to each aiter backend on
+# gfx950, so that the ops' tests cover aiter's kernels as well as MSLK's.
+_FP8_ROWWISE_AITER_SHAPES: dict[tuple[int, int, int], str] = {
+    (1, 1280, 8192): "aiter_triton",
+    (3, 2112, 7168): "aiter_triton",
+    (8192, 1280, 8192): "aiter_ck",
+}
+# The same for f8f8bf16_rowwise_out, which has its own table.
+_FP8_ROWWISE_OUT_AITER_SHAPES: dict[tuple[int, int, int], str] = {
+    (1, 1280, 8192): "aiter_triton",
+    (2, 2112, 7168): "aiter_triton",
+}
+
+
 @skipUnlessRocm()
 @skipUnlessGfxArch("gfx942", "gfx950")
 @unittest.skipUnless(
@@ -4155,11 +4333,56 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         out = xq.float() @ wq.float().transpose(-1, -2)
         return out * x_scale[..., None] * w_scale[..., None, :]
 
+    def _run_routed(
+        self,
+        op: str,
+        backend: str,
+        args: tuple[object, ...],
+        expected: Optional[str],
+        shapes: str,
+    ) -> object:
+        """Runs ``op`` on ``args`` on ``backend``, or as its routing chooses
+        for "default", in which case the routing must choose ``expected``
+        (an aiter backend, or None to not check), as listed in ``shapes``."""
+        with (
+            force_backend(op, backend)
+            if backend != "default"
+            else contextlib.nullcontext()
+        ):
+            result = getattr(torch.ops.mslk, op)(*args)
+        # The tables cover gfx950 only; elsewhere MSLK's kernel serves every shape.
+        if (
+            backend == "default"
+            and expected
+            and device_key(torch.cuda.current_device()) == ("gfx950", 256)
+            and is_aiter_enabled(op)
+        ):
+            self.assertEqual(
+                FP8_ROWWISE_ROUTINGS[op].backend_for(*args),
+                expected,
+                "the tuning table no longer routes this shape to that aiter "
+                f"backend; replace it in {shapes} with one it does",
+            )
+        return result
+
     @parameterized.expand(
         [
-            (M, N, K, op, dtype)
+            (op, rank)
+            for op in ("f8f8bf16_rowwise", "f8f8f16_rowwise")
+            for rank in (0, 1)
+        ]
+    )
+    def test_rejects_malformed_weights(self, op: str, rank: int) -> None:
+        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
+        wq = wq[0, 0] if rank == 0 else wq.flatten()
+        with self.assertRaisesRegex(RuntimeError, "WQ must be"):
+            getattr(torch.ops.mslk, op)(xq, wq, x_scale, w_scale)
+
+    @parameterized.expand(
+        [
+            (M, N, K, op, dtype, backend)
             # All but the first two stop mid-tile in N and/or K; the last four
-            # stop mid-load or mid-store too.
+            # stop mid-load or mid-store too. Then the shapes routed to aiter.
             for M, N, K in [
                 (1, 4096, 4096),
                 (300, 2048, 7168),
@@ -4168,26 +4391,51 @@ class FlyDSLRowwiseTest(unittest.TestCase):
                 (16, 1028, 514),
                 (3, 100, 8),
                 (16, 7, 33),
+                *_FP8_ROWWISE_AITER_SHAPES,
             ]
             for op, dtype in [
                 ("f8f8bf16_rowwise", torch.bfloat16),
                 ("f8f8f16_rowwise", torch.float16),
             ]
+            # "default" uses the op's routing, which sends the shapes in its
+            # tuning table to aiter or MSLK's kernel; "mslk" forces MSLK's
+            # kernel, the fallback, on every shape.
+            for backend in ("default", "mslk")
         ]
     )
-    def test_gemm(self, M: int, N: int, K: int, op: str, dtype: torch.dtype) -> None:
+    def test_gemm(
+        self, M: int, N: int, K: int, op: str, dtype: torch.dtype, backend: str
+    ) -> None:
         xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
-        out = getattr(torch.ops.mslk, op)(xq, wq, x_scale, w_scale)
+        out = self._run_routed(
+            op,
+            backend,
+            (xq, wq, x_scale, w_scale),
+            _FP8_ROWWISE_AITER_SHAPES.get((M, N, K)),
+            "_FP8_ROWWISE_AITER_SHAPES",
+        )
         self.assertEqual(out.dtype, dtype)
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
 
-    def test_out(self) -> None:
-        xq, wq, x_scale, w_scale = self._quantized(33, 1104, n=1040)
-        out = torch.full(
-            (33, 1040), float("nan"), dtype=torch.bfloat16, device=self.device
+    @parameterized.expand(
+        [
+            (M, N, K, backend)
+            for M, N, K in [(33, 1040, 1104), *_FP8_ROWWISE_OUT_AITER_SHAPES]
+            for backend in ("default", "mslk")
+        ]
+    )
+    def test_out(self, M: int, N: int, K: int, backend: str) -> None:
+        op = "f8f8bf16_rowwise_out"
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
+        out = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device=self.device)
+        self._run_routed(
+            op,
+            backend,
+            (xq, wq, x_scale, w_scale, out),
+            _FP8_ROWWISE_OUT_AITER_SHAPES.get((M, N, K)),
+            "_FP8_ROWWISE_OUT_AITER_SHAPES",
         )
-        torch.ops.mslk.f8f8bf16_rowwise_out(xq, wq, x_scale, w_scale, out)
         ref = self._reference(xq, wq, x_scale, w_scale)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
 
@@ -4276,10 +4524,14 @@ class FlyDSLRowwiseTest(unittest.TestCase):
             getattr(torch.ops.mslk, op), inputs, test_utils=("test_faketensor",)
         )
 
-    def test_rejects_what_ck_rejects(self) -> None:
+    # The second shape is one the tuning table routes to aiter, so that the
+    # routing's acceptance check is held to the same rules as MSLK's kernel.
+    @parameterized.expand([((16, 256, 512),), (next(iter(_FP8_ROWWISE_AITER_SHAPES)),)])
+    def test_rejects_what_ck_rejects(self, shape: tuple[int, int, int]) -> None:
+        M, N, K = shape
         op = torch.ops.mslk.f8f8bf16_rowwise
-        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
-        bias = torch.zeros(256, dtype=torch.bfloat16, device=self.device)
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
+        bias = torch.zeros(N, dtype=torch.bfloat16, device=self.device)
         with self.assertRaisesRegex(RuntimeError, "fused bias"):
             op(xq, wq, x_scale, w_scale, bias)
         with self.assertRaisesRegex(RuntimeError, "fused bias"):
@@ -4295,11 +4547,16 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "float8|dtype"):
             op(xq.float(), wq.float(), x_scale, w_scale)
 
+    @parameterized.expand([((16, 256, 512),), (next(iter(_FP8_ROWWISE_AITER_SHAPES)),)])
     @skipUnlessGfxArch("gfx950")
-    def test_fnuz_on_gfx950_names_the_override(self) -> None:
+    def test_fnuz_on_gfx950_names_the_override(
+        self, shape: tuple[int, int, int]
+    ) -> None:
         # MSLK_ROCM_FORCE_FP8FNUZ_TYPE makes MSLK's quantizers emit fnuz on
-        # gfx950, whose kernels read OCP FP8; the error has to say so.
-        xq, wq, x_scale, w_scale = self._quantized(16, 512, n=256)
+        # gfx950, whose kernels read OCP FP8; the error has to say so. The
+        # second shape is one the tuning table routes to aiter.
+        M, N, K = shape
+        xq, wq, x_scale, w_scale = self._quantized(M, K, n=N)
         fnuz = torch.float8_e4m3fnuz
         xq, wq = xq.view(torch.int8).view(fnuz), wq.view(torch.int8).view(fnuz)
         with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):

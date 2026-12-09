@@ -17,8 +17,6 @@
 #include <torch/library.h>
 #include <torch/torch.h>
 
-using namespace cutlass;
-
 #include <optional>
 
 enum class KernelType { UMMA_I = 0, UMMA_P = 1 };
