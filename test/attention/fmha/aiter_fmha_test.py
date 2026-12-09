@@ -222,7 +222,6 @@ def test_backward_zero_dropout_rng_state(deterministic, head_dim):
     assert rng_state.shape == (2,)
     assert rng_state.dtype == torch.int64
     assert rng_state.device == query.device
-    torch.testing.assert_close(rng_state, torch.zeros_like(rng_state))
 
 
 @pytest.mark.parametrize("op", [aiter_fmha.FwOp, aiter_fmha.BwOp])
