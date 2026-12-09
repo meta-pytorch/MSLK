@@ -269,6 +269,13 @@ class FlydslCrossVarlenTest(unittest.TestCase):
             "fp32": _call_args(
                 {**base, **{n: base[n].float() for n in ("q", "k", "v")}}
             ),
+            "negative alpha": {**_call_args(base), "alpha": -0.1},
+            "zero alpha": {**_call_args(base), "alpha": 0.0},
+            # A sequence of max_seq_len keys would put K/V past 4 GiB.
+            "K/V past 4 GiB": {
+                **_call_args(base),
+                "max_seq_len": (1 << 32) // base["k"][0].nbytes,
+            },
         }
         for name, args in cases.items():
             with self.subTest(name):
