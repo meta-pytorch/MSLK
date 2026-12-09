@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Which backend serves each HSTU attention op that has more than one, per call.
+"""Which backend serves each attention op that has more than one, per call.
 
 One module per op: it lists the op's backends, decides which of them can take
 a call's arguments, and picks among those from the op's tuning table in
