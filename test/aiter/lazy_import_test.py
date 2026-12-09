@@ -36,6 +36,9 @@ class LazyAiterImportTest(unittest.TestCase):
             "mslk.quantize.triton.fp8_quantize",
             "mslk.quantize.aiter.quantize_fp8_tensor",
             "mslk.quantize.dispatch.quantize_fp8_tensor",
+            "mslk.attention.fmha",
+            "mslk.attention.aiter.fmha",
+            "mslk.attention.dispatch.fmha",
         ):
             imported = importlib.import_module(module)
             if module == "mslk.attention.dispatch.paged_attention_decode_fp8":

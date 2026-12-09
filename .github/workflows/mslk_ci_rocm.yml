@@ -52,6 +52,7 @@ on:
       - 'mslk/gemm/__init__.py'
       - 'mslk/gemm/_meta.py'
       # aiter backends, their tuning tables and tuning scripts
+      - 'mslk/attention/fmha/**'
       - 'mslk/gemm/aiter/**'
       - 'mslk/gemm/dispatch/**'
       - 'mslk/quantize/aiter/**'
