@@ -263,6 +263,21 @@ def test_tensor_bias_backward_beyond_2_31_elements() -> None:
             _assert_close(f"batch {i} {name}", got[i], ref)
 
 
+def test_declines_small_attention_fp32_gradients_of_4_gib() -> None:
+    # Head dim 512 runs the small-attention backward, whose fp32 dQ/dK/dV are
+    # whole-tensor buffers: B = 8320 (4.06 GiB fp32 dQ) must be declined, B =
+    # 8000 (3.91 GiB) not. Batch-expanded inputs keep the test small.
+    _require_gfx950()
+    one = torch.empty(1, 32, 8, 512, **BF16)
+    for batch, declined in ((8000, False), (8320, True)):
+        x = one.expand(batch, -1, -1, -1)
+        reasons = flydsl.BwOp.not_supported_reasons(
+            fmha.common.Inputs(query=x, key=x, value=x)
+        )
+        hit = any("small-attention backward" in r for r in reasons)
+        assert hit == declined, (batch, reasons)
+
+
 def test_declines_a_bias_plane_whose_fp32_gradient_exceeds_4_gib() -> None:
     _require_gfx950()
     q = torch.randn(1, 32768, 1, 64, **BF16)

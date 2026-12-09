@@ -1018,10 +1018,18 @@ def _large_input_reasons(d: Inputs) -> List[str]:
     if not _may_exceed_addressing(q, k, v, max(2 * dqk, 2 * dv, 32), bias):
         return []
     if not is_gfx950() or max(dqk, dv) > 256:
-        if max(q.numel(), k.numel(), v.numel()) >= 1 << 31:
+        numel = max(q.numel(), k.numel(), v.numel())
+        if numel >= 1 << 31:
             return [
                 "inputs of 2^31 or more elements are supported by the gfx950 "
                 "backward kernel only (head dims <= 256)"
+            ]
+        # The small-attention backward (head dims > 256) addresses its fp32
+        # dQ/dK/dV as whole tensors, one buffer descriptor each.
+        if max(dqk, dv) > 256 and numel * 4 >= _DESCRIPTOR_BYTES:
+            return [
+                "fp32 gradients of 4 GiB or more are not supported by the "
+                "small-attention backward (head dims > 256)"
             ]
         return []
     d_pad = next(x for x in _BWD_GFX950_HEAD_DIMS if x >= max(dqk, dv))
