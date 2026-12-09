@@ -5,11 +5,13 @@
 # LICENSE file in the root directory of this source tree.
 
 """Which backend serves MSLK's FP8 rowwise GEMM ops on ROCm
-(``mslk::f8f8bf16_rowwise``, ``f8f8bf16_rowwise_out`` and ``f8f8f16_rowwise``).
+(``mslk::f8f8bf16_rowwise``, ``f8f8bf16_rowwise_out``, ``f8f8f16_rowwise`` and
+``f8f8bf16_rowwise_batched``).
 
 - ``mslk``: MSLK's own kernel (FlyDSL where it supports the GPU, else CK; see
   ``mslk/gemm/__init__.py``), the default and the fallback.
-- ``aiter_ck`` and ``aiter_triton``: aiter's ``gemm_a8w8``
+- ``aiter_ck`` and ``aiter_triton``: aiter's ``gemm_a8w8``, or for the
+  batched op aiter's Triton ``batched_gemm_a8w8``
   (``mslk/gemm/aiter/fp8_rowwise.py``), for the shapes the op's table assigns
   to them.
 
@@ -17,12 +19,17 @@ The ops that return their output share ``tables/fp8_rowwise.csv``, tuned on
 ``f8f8bf16_rowwise``: ``f8f8f16_rowwise`` differs only in the output's dtype.
 ``f8f8bf16_rowwise_out`` writes into the caller's buffer, which aiter's CK
 backend cannot, so it has its own table, ``tables/fp8_rowwise_out.csv``, with
-aiter's Triton backend as its only aiter candidate. The tables are written by
-``bench/aiter/tune_fp8_rowwise.py`` and ``tune_fp8_rowwise_out.py``.
+aiter's Triton backend as its only aiter candidate. ``f8f8bf16_rowwise_batched``
+has ``tables/fp8_rowwise_batched.csv``, keyed by the batch count B as well; aiter's
+CK batched GEMM takes INT8 operands only, so Triton is its only aiter candidate
+too. The tables are written by ``bench/aiter/tune_fp8_rowwise.py``,
+``tune_fp8_rowwise_out.py`` and ``tune_fp8_rowwise_batched.py``.
 
 The tables hold rows only for gfx950 with 256 CUs (a whole MI350X or MI355X),
-and only for the N and K they list. Calls on any other GPU, partition or (N, K)
-go to MSLK's kernel; serving them from aiter takes tuning on that GPU.
+and only for the N and K they list; the batched table also only for the batch
+counts it lists, as B, unlike M, is not bucketed. Calls on any other GPU,
+partition, (N, K) or B go to MSLK's kernel; serving them from aiter takes
+tuning on that GPU.
 
 Each op has its own routing under its own name, which
 :func:`~mslk.aiter.routing.force_backend` and ``MSLK_DISABLE_AITER_OPS`` take.
@@ -43,7 +50,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import torch
 from mslk.aiter.common import is_aiter_enabled
 from mslk.aiter.routing import MSLK, OpRouting
-from mslk.gemm.flydsl.fp8_rowwise_gemm import rowwise_error
+from mslk.gemm.flydsl.fp8_rowwise_gemm import batched_error, rowwise_error
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -55,6 +62,8 @@ OP: str = "f8f8bf16_rowwise"
 BACKENDS: Tuple[str, ...] = (MSLK, AITER_CK, AITER_TRITON)
 OUT_OP: str = "f8f8bf16_rowwise_out"
 OUT_BACKENDS: Tuple[str, ...] = (MSLK, AITER_TRITON)
+BATCHED_OP: str = "f8f8bf16_rowwise_batched"
+BATCHED_BACKENDS: Tuple[str, ...] = (MSLK, AITER_TRITON)
 
 
 def _mslk(op: str) -> Callable[..., object]:
@@ -97,6 +106,20 @@ def _aiter_triton_out(
     fp8_rowwise.gemm_triton(XQ, WQ, x_scale, w_scale, torch.bfloat16, output)
 
 
+def _aiter_triton_batched(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    use_fast_accum: bool = True,
+    output: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    from mslk.gemm.aiter import fp8_rowwise
+
+    return fp8_rowwise.gemm_triton_batched(XQ, WQ, x_scale, w_scale, output)
+
+
 def _accepts(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -130,12 +153,33 @@ def _accepts_out(
     )
 
 
+def _accepts_batched(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    use_fast_accum: bool = True,
+    output: Optional[torch.Tensor] = None,
+) -> bool:
+    # The kernel's own rules (mslk/gemm/flydsl/fp8_rowwise_gemm.py).
+    return batched_error(XQ, WQ, x_scale, w_scale, bias, use_fast_accum, output) is None
+
+
 def _key(
     XQ: torch.Tensor, WQ: torch.Tensor, *args: object, **kwargs: object
 ) -> Tuple[Sequence[object], int]:
     if WQ.dim() != 2 or XQ.dim() < 1:
         return (), 0
     return (WQ.shape[0], WQ.shape[1]), math.prod(XQ.shape[:-1])
+
+
+def _key_batched(
+    XQ: torch.Tensor, WQ: torch.Tensor, *args: object, **kwargs: object
+) -> Tuple[Sequence[object], int]:
+    if XQ.dim() != 3 or WQ.dim() != 3:
+        return (), 0
+    return tuple(WQ.shape), XQ.shape[1]
 
 
 def _routing(
@@ -186,6 +230,14 @@ ROUTINGS: Dict[str, OpRouting] = {
         "tables/fp8_rowwise_out.csv",
         {AITER_TRITON: _aiter_triton_out},
         _accepts_out,
+    ),
+    BATCHED_OP: _routing(
+        BATCHED_OP,
+        "tables/fp8_rowwise_batched.csv",
+        {AITER_TRITON: _aiter_triton_batched},
+        _accepts_batched,
+        key_columns=("B", "N", "K"),
+        key=_key_batched,
     ),
 }
 

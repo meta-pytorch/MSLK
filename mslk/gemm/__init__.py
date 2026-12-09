@@ -295,13 +295,14 @@ if torch.version.hip is not None:
     # The FP8 rowwise ops, preshuffled and plain, are bound to CK in C++ only
     # under private ``_<op>_ck`` names. Each public op is served by the named
     # FlyDSL module where it is opted into and supports the GPU the inputs are
-    # on, and by that CK op otherwise. The plain non-batched ops are routed per
-    # shape between that choice (the routing's MSLK backend) and aiter; see
+    # on, and by that CK op otherwise. The plain ops are routed per shape
+    # between that choice (the routing's MSLK backend) and aiter; see
     # mslk/gemm/dispatch/fp8_rowwise.py.
     _ROUTED_FP8_ROWWISE_OPS = (
         "f8f8bf16_rowwise",
         "f8f8bf16_rowwise_out",
         "f8f8f16_rowwise",
+        "f8f8bf16_rowwise_batched",
     )
 
     def _rowwise_routed(op: str) -> Callable[..., Any]:

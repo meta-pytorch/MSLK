@@ -74,6 +74,18 @@ def _fp8_rowwise_out_args(row: Dict[str, str]) -> Args:
     return (xq, wq, x_scale, w_scale, out), {}
 
 
+def _fp8_rowwise_batched_args(row: Dict[str, str]) -> Args:
+    B, M = int(row["B"]), int(row["M_max"])
+    N, K = int(row["N"]), int(row["K"])
+    xq, x_scale = quantize_fp8_row(
+        torch.randn(B, M, K, device="cuda", dtype=torch.bfloat16)
+    )
+    wq, w_scale = quantize_fp8_row(
+        torch.randn(B, N, K, device="cuda", dtype=torch.bfloat16)
+    )
+    return (xq, wq, x_scale.view(B, M), w_scale.view(B, N)), {}
+
+
 # (name, routing, the registered op, arguments for a table row)
 CASES: List[Tuple[str, OpRouting, Callable[..., Any], Callable[..., Args]]] = [
     (
@@ -100,7 +112,10 @@ CASES: List[Tuple[str, OpRouting, Callable[..., Any], Callable[..., Args]]] = [
             fp8_rowwise.ROUTINGS[op],
             # Looked up on call: f8f8f16_rowwise is only defined on ROCm.
             lambda *a, _op=op, **kw: getattr(torch.ops.mslk, _op)(*a, **kw),
-            _fp8_rowwise_out_args if op == fp8_rowwise.OUT_OP else _fp8_rowwise_args,
+            {
+                fp8_rowwise.OUT_OP: _fp8_rowwise_out_args,
+                fp8_rowwise.BATCHED_OP: _fp8_rowwise_batched_args,
+            }.get(op, _fp8_rowwise_args),
         )
         for op in fp8_rowwise.ROUTINGS
     ),

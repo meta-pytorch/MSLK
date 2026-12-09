@@ -4301,6 +4301,10 @@ _FP8_ROWWISE_OUT_AITER_SHAPES: dict[tuple[int, int, int], str] = {
     (1, 1280, 8192): "aiter_triton",
     (2, 2112, 7168): "aiter_triton",
 }
+# The same for f8f8bf16_rowwise_batched, as (B, M, N, K).
+_FP8_ROWWISE_BATCHED_AITER_SHAPES: dict[tuple[int, int, int, int], str] = {
+    (8, 8192, 96, 5120): "aiter_triton",
+}
 
 
 @skipUnlessRocm()
@@ -4454,17 +4458,34 @@ class FlyDSLRowwiseTest(unittest.TestCase):
             torch.ops.mslk.f8f8bf16_rowwise_out(xq, wq, x_scale, w_scale, out[:5])
 
     @parameterized.expand(
-        [(4, 64, 256, 512), (3, 1, 1024, 4096), (2, 300, 1040, 1104), (2, 37, 100, 520)]
+        [
+            (B, M, N, K, backend)
+            for B, M, N, K in [
+                (4, 64, 256, 512),
+                (3, 1, 1024, 4096),
+                (2, 300, 1040, 1104),
+                (2, 37, 100, 520),
+                *_FP8_ROWWISE_BATCHED_AITER_SHAPES,
+            ]
+            for backend in ("default", "mslk")
+        ]
     )
-    def test_batched(self, B: int, M: int, N: int, K: int) -> None:
+    def test_batched(self, B: int, M: int, N: int, K: int, backend: str) -> None:
+        op = "f8f8bf16_rowwise_batched"
         xq, wq, x_scale, w_scale = self._quantized(B, M, K, n=N)
         ref = self._reference(xq, wq, x_scale, w_scale)
-        out = torch.ops.mslk.f8f8bf16_rowwise_batched(xq, wq, x_scale, w_scale)
-        torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
         buf = torch.full(
             (B, M, N), float("nan"), dtype=torch.bfloat16, device=self.device
         )
-        torch.ops.mslk.f8f8bf16_rowwise_batched(xq, wq, x_scale, w_scale, output=buf)
+        expected = _FP8_ROWWISE_BATCHED_AITER_SHAPES.get((B, M, N, K))
+        shapes = "_FP8_ROWWISE_BATCHED_AITER_SHAPES"
+        out = self._run_routed(
+            op, backend, (xq, wq, x_scale, w_scale), expected, shapes
+        )
+        self._run_routed(
+            op, backend, (xq, wq, x_scale, w_scale, None, True, buf), expected, shapes
+        )
+        torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
         torch.testing.assert_close(buf.float(), ref, atol=1e-3, rtol=1e-2)
 
     @parameterized.expand(
@@ -4561,6 +4582,41 @@ class FlyDSLRowwiseTest(unittest.TestCase):
         xq, wq = xq.view(torch.int8).view(fnuz), wq.view(torch.int8).view(fnuz)
         with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):
             torch.ops.mslk.f8f8bf16_rowwise(xq, wq, x_scale, w_scale)
+
+    @parameterized.expand(
+        [((2, 16, 256, 512),), (next(iter(_FP8_ROWWISE_BATCHED_AITER_SHAPES)),)]
+    )
+    @skipUnlessGfxArch("gfx950")
+    def test_batched_fnuz_on_gfx950_names_the_override(
+        self, shape: tuple[int, int, int, int]
+    ) -> None:
+        # As above, for the batched op; the second shape is one its tuning
+        # table routes to aiter.
+        B, M, N, K = shape
+        xq, wq, x_scale, w_scale = self._quantized(B, M, K, n=N)
+        fnuz = torch.float8_e4m3fnuz
+        xq, wq = xq.view(torch.int8).view(fnuz), wq.view(torch.int8).view(fnuz)
+        with self.assertRaisesRegex(RuntimeError, "MSLK_ROCM_FORCE_FP8FNUZ_TYPE"):
+            torch.ops.mslk.f8f8bf16_rowwise_batched(xq, wq, x_scale, w_scale)
+
+    @parameterized.expand([("x", 0), ("x", 1), ("w", 0), ("w", 1)])
+    def test_batched_rejects_malformed_inputs(self, operand: str, rank: int) -> None:
+        xq, wq, x_scale, w_scale = self._quantized(2, 16, 512, n=256)
+        if operand == "x":
+            xq = xq[0, 0, 0] if rank == 0 else xq.flatten()
+        else:
+            wq = wq[0, 0, 0] if rank == 0 else wq.flatten()
+        with self.assertRaisesRegex(RuntimeError, "Inputs must have 3 dimensions"):
+            torch.ops.mslk.f8f8bf16_rowwise_batched(xq, wq, x_scale, w_scale)
+
+    @parameterized.expand([(2, 16, 256, 512), (8, 4096, 96, 5120)])
+    def test_batched_rejects_flat_output(self, B: int, M: int, N: int, K: int) -> None:
+        xq, wq, x_scale, w_scale = self._quantized(B, M, K, n=N)
+        output = torch.empty(B * M, N, device=self.device, dtype=torch.bfloat16)
+        with self.assertRaisesRegex(RuntimeError, "output must be"):
+            torch.ops.mslk.f8f8bf16_rowwise_batched(
+                xq, wq, x_scale, w_scale, output=output
+            )
 
     @unittest.skipUnless(torch.cuda.device_count() > 1, "requires two AMD GPUs")
     def test_rejects_output_on_another_device(self) -> None:
