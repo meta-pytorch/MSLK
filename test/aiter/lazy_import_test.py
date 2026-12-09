@@ -32,6 +32,10 @@ class LazyAiterImportTest(unittest.TestCase):
             "mslk.attention.aiter.paged_attention_decode_fp8",
             "mslk.attention.dispatch.paged_attention_decode_fp8",
             "mslk.attention.flydsl.decode.pa_decode_fp8_dispatch",
+            "mslk.quantize",
+            "mslk.quantize.triton.fp8_quantize",
+            "mslk.quantize.aiter.quantize_fp8_tensor",
+            "mslk.quantize.dispatch.quantize_fp8_tensor",
         ):
             imported = importlib.import_module(module)
             if module == "mslk.attention.dispatch.paged_attention_decode_fp8":
@@ -40,6 +44,11 @@ class LazyAiterImportTest(unittest.TestCase):
         for op in ("f8f8bf16_rowwise_preshuffle", "f8f8f16_rowwise_preshuffle"):
             routing = importlib.import_module(f"mslk.gemm.dispatch.{op}").ROUTING
             self.assertTrue(routing.table.rows)
+
+        routing = importlib.import_module(
+            "mslk.quantize.dispatch.quantize_fp8_tensor"
+        ).ROUTING
+        self.assertTrue(routing.table.rows)
         self.assertNotIn("aiter", sys.modules)
 
 
