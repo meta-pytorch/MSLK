@@ -243,6 +243,50 @@ class MslkBackendTest(unittest.TestCase):
                     for name in ("q", "k") + (() if shared_kv else ("v",)):
                         _close(a[name].grad, b[name].grad)
 
+    def test_empty_backward_with_broadcast_grad(self) -> None:
+        """out.sum().backward() passes a stride-0 grad, which .contiguous()
+        keeps when there are no tokens: empty calls must accept it."""
+        offsets = torch.zeros(3, dtype=torch.int64, device=CUDA)
+
+        def leaves():
+            return [
+                torch.randn(0, 2, 64, device=CUDA, requires_grad=True) for _ in "qkv"
+            ]
+
+        for N in (0, 64):
+            with self.subTest(op="ragged", N=N):
+                q, k, v = leaves()
+                out, _ = hstu.ragged_hstu_attention(
+                    N=N,
+                    alpha=1.0,
+                    q=q,
+                    k=k,
+                    v=v,
+                    seq_offsets=offsets,
+                    invalid_attn_mask_type="lower_triangular",
+                )
+                out.sum().backward()
+                for t in (q, k, v):
+                    self.assertEqual(t.grad.shape, t.shape)
+        with self.subTest(op="cross"):
+            q, k, v = leaves()
+            out, _ = hstu.cross_hstu_attention(
+                q=q,
+                k=k,
+                v=v,
+                seq_offsets=offsets,
+                seq_offsets_q=offsets,
+                max_seq_len=64,
+                max_q_len=16,
+                alpha=1.0,
+                attn_scale=torch.tensor(1.0, device=CUDA),
+                num_softmax_heads=2,
+                G=1,
+            )
+            out.sum().backward()
+            for t in (q, k, v):
+                self.assertEqual(t.grad.shape, t.shape)
+
     def test_warns_once_on_large_inputs(self) -> None:
         q = torch.zeros(2, 1, 16, device=CUDA)
         _reference_backend._warned.discard("hstu_ragged_fwd")

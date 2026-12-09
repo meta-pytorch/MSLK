@@ -35,7 +35,9 @@ def _check_dtype(t: torch.Tensor, name: str) -> None:
 
 
 def _check_contiguous_last_dim(t: torch.Tensor, name: str) -> None:
-    if t.dim() > 0 and t.shape[-1] > 1 and t.stride(-1) != 1:
+    # An empty tensor has no layout to check: .contiguous() keeps the stride-0
+    # gradient of out.sum() when there are no elements.
+    if t.numel() > 0 and t.shape[-1] > 1 and t.stride(-1) != 1:
         _fail(f"{name} must be contiguous in the last dimension")
 
 
