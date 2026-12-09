@@ -23,6 +23,7 @@ on:
       - 'ci/scripts/utils_rocm.bash'
       - 'ci/scripts/utils_flydsl.bash'
       - 'ci/scripts/utils_aiter.bash'
+      - 'ci/scripts/mslk_test.bash'
       - 'setup.py'
       # Pinned FlyDSL and aiter versions
       - 'ci/flydsl_version.txt'
@@ -45,7 +46,14 @@ on:
       # FlyDSL paged-attention decode backend (fmha op layer) and tests
       - 'mslk/attention/fmha/flydsl_decoder.py'
       - 'mslk/attention/fmha/flydsl_splitk.py'
+      - 'mslk/attention/fmha/flydsl.py'
       - 'test/attention/fmha/**'
+      # HSTU ops: API, backend routing and tables, their aiter backends,
+      # and the FlyDSL kernels' tests
+      - 'mslk/attention/hstu/**'
+      - 'mslk/attention/dispatch/**'
+      - 'mslk/attention/aiter/**'
+      - 'test/attention/hstu/**'
       # FlyDSL GEMM ops
       - 'mslk/gemm/flydsl/**'
       # Arbitrates which backend serves each GEMM op on ROCm
