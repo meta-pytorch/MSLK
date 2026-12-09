@@ -91,7 +91,8 @@ def aiter_fmha_backward(
     dk = torch.empty_like(key)
     dv = torch.empty_like(value)
 
-    rng_state = torch.zeros(2, dtype=torch.int64, device=query.device)
+    # AITER's _flash_attn_forward returns empty int64 rng_state; match that.
+    rng_state = torch.empty((2,), dtype=torch.int64, device=query.device)
 
     mha._flash_attn_backward(
         dout=grad.contiguous(),
