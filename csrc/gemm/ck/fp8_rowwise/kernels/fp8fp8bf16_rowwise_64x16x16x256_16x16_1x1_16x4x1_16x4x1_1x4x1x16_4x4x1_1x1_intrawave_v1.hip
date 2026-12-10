@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <ATen/cuda/Atomic.cuh>
+#include <ATen/hip/Atomic.cuh>
 
 #include "fp8_rowwise_common.h"
 
