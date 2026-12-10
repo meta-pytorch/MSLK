@@ -92,6 +92,18 @@ if torch.version.hip is not None:
         mx8mx8_gemm,
     )
 
+    @torch.library.impl("mslk::bf16bf16bf16_grouped_grad", "CUDA")
+    def _bf16_grouped_grad_impl(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        M_sizes: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        num_sms: Optional[int] = None,
+    ) -> torch.Tensor:
+        from mslk.gemm.dispatch.bf16bf16bf16_grouped_grad import ROUTING
+
+        return ROUTING(X, W, M_sizes, out, num_sms)
+
     # FlyDSL is an opt-in backend: this package deliberately does NOT depend on
     # //mslk/mslk/gemm:flydsl_ops. That dependency drags the FlyDSL wheel into
     # the binary of everything that reaches mslk.gemm transitively (torchao
@@ -279,11 +291,15 @@ if torch.version.hip is not None:
                     f"out must hold {total_m * n} elements, got {out.numel()}"
                 )
                 assert out.is_contiguous(), "out must be contiguous"
-            device_index = X.get_device()
-            with torch.cuda.device(device_index):
-                return _bf16bf16bf16_grouped_stacked_impl(device_index)(
-                    X, W, M_sizes, out, num_sms
-                )
+            # Imported on first call, like the backends it chooses between.
+            from mslk.gemm.dispatch.bf16bf16bf16_grouped_stacked import (
+                ROUTING as _grouped_stacked_routing,
+                warn_if_not_autotuned,
+            )
+
+            warn_if_not_autotuned()
+            with torch.cuda.device(X.get_device()):
+                return _grouped_stacked_routing(X, W, M_sizes, out, num_sms)
 
         if not torch._C._dispatch_has_kernel_for_dispatch_key(
             "mslk::bf16bf16bf16_grouped_stacked", "CUDA"

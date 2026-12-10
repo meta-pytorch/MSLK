@@ -16,7 +16,7 @@ import mslk.gemm  # noqa: F401
 import mslk.quantize  # noqa: F401
 import torch
 import triton  # noqa: F401
-from mslk.aiter.common import is_aiter_available, is_aiter_enabled
+from mslk.aiter.common import import_aiter_module, is_aiter_available, is_aiter_enabled
 from mslk.aiter.routing import device_key, force_backend, OpRouting
 from mslk.flydsl.common import (
     flydsl_version,
@@ -26,6 +26,14 @@ from mslk.flydsl.common import (
 from mslk.gemm.dispatch import (
     f8f8bf16_rowwise_preshuffle as f8f8bf16_rowwise_preshuffle_dispatch,
     f8f8f16_rowwise_preshuffle as f8f8f16_rowwise_preshuffle_dispatch,
+)
+from mslk.gemm.dispatch.bf16bf16bf16_grouped_grad import (
+    OP as BF16_GROUPED_GRAD_OP,
+    ROUTING as BF16_GROUPED_GRAD_ROUTING,
+)
+from mslk.gemm.dispatch.bf16bf16bf16_grouped_stacked import (
+    OP as BF16_GROUPED_STACKED_OP,
+    ROUTING as BF16_GROUPED_STACKED_ROUTING,
 )
 from mslk.gemm.dispatch.f4f4bf16 import OP as F4F4BF16_OP, ROUTING as F4F4BF16_ROUTING
 from mslk.gemm.dispatch.fp8_rowwise import ROUTINGS as FP8_ROWWISE_ROUTINGS
@@ -321,6 +329,44 @@ class F8F8F16RowwiseCompileTests(unittest.TestCase):
         torch.compile(torch.ops.mslk.f8f8f16_rowwise)(
             self.XQ, self.WQ, self.row_scale, self.col_scale
         )
+
+
+# (G, N, K, M) shapes that the BF16 grouped ops' tuning tables route to aiter on
+# gfx950, so that the ops' tests cover aiter's kernel as well as MSLK's.
+_BF16_GROUPED_STACKED_AITER_SHAPES: tuple[tuple[int, int, int, int], ...] = (
+    (8, 28672, 4096, 3000),
+    (16, 16384, 5120, 12000),
+)
+_BF16_GROUPED_GRAD_AITER_SHAPES: tuple[tuple[int, int, int, int], ...] = (
+    (8, 14336, 4096, 6000),
+    (32, 7168, 4096, 20000),
+)
+
+
+def _uneven_m_sizes(G: int, M: int, device: torch.device) -> torch.Tensor:
+    """M rows over G groups, skewed as MoE routing makes them; some empty."""
+    weights = torch.rand(G).pow(3) + 1e-3
+    picks = torch.multinomial(weights, M, replacement=True)
+    return torch.bincount(picks, minlength=G).to(device=device, dtype=torch.int64)
+
+
+def _grouped_reference(
+    x: torch.Tensor, w_kn: torch.Tensor, m_sizes: torch.Tensor
+) -> torch.Tensor:
+    """FP32 ``x[g] @ w_kn[g]`` for each group ``g`` of the rows of ``x``."""
+    out = torch.empty(x.shape[0], w_kn.shape[2], dtype=torch.float32, device=x.device)
+    start = 0
+    for g, size in enumerate(m_sizes.tolist()):
+        out[start : start + size] = x[start : start + size].float() @ w_kn[g].float()
+        start += size
+    return out
+
+
+def _table_covers_device(routing: OpRouting) -> bool:
+    gfx, cu_num = device_key(torch.cuda.current_device())
+    return any(
+        (r["gfx"], r["cu_num"]) == (gfx, str(cu_num)) for r in routing.table.rows
+    )
 
 
 @skipUnlessGfxArch("gfx942", "gfx950")
@@ -1265,6 +1311,101 @@ class FP8Tests(unittest.TestCase):
         ).to(torch.bfloat16)
 
         torch.testing.assert_close(actual, expected, atol=8.0e-3, rtol=8.0e-3)
+
+    @skipUnlessRocm()
+    @parameterized.expand(
+        [
+            (*shape, backend)
+            for shape in (
+                (4, 512, 256, 1),  # one row
+                (16, 2880, 2880, 300),  # K == N
+                (32, 4096, 7168, 100),  # in the tuning table, routed to MSLK
+                (128, 3072, 4096, 64),  # more groups than rows
+                *_BF16_GROUPED_STACKED_AITER_SHAPES,
+            )
+            for backend in ("default", "mslk", "aiter")
+        ]
+    )
+    def test_bf16_grouped_stacked_backends(
+        self, G: int, N: int, K: int, M: int, backend: str
+    ) -> None:
+        op, routing = BF16_GROUPED_STACKED_OP, BF16_GROUPED_STACKED_ROUTING
+        if backend == "aiter" and not is_aiter_enabled(op):
+            self.skipTest("requires the pinned aiter, enabled for the op")
+        torch.manual_seed(hash((G, N, K, M)))
+        M_sizes = _uneven_m_sizes(G, M, self.device)
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=self.device)
+        w = torch.randn((G, N, K), dtype=torch.bfloat16, device=self.device)
+        out = torch.full(
+            (M * N,), float("nan"), dtype=torch.bfloat16, device=self.device
+        )
+        # A reduced num_sms on aiter becomes gmm's grid_dim.
+        num_sms = 64 if backend == "aiter" else None
+        args = (x, w, M_sizes, out, num_sms)
+
+        with (
+            force_backend(op, backend)
+            if backend != "default"
+            else contextlib.nullcontext()
+        ):
+            served_by = routing.backend_for(*args)
+            # aiter warns when num_sms overrides its own grid.
+            with (
+                self.assertWarnsRegex(UserWarning, "grid dim with 64")
+                if served_by == "aiter" and num_sms is not None
+                else contextlib.nullcontext()
+            ):
+                actual = torch.ops.mslk.bf16bf16bf16_grouped_stacked(*args)
+
+        self.assertEqual(actual.data_ptr(), out.data_ptr())
+        expected = _grouped_reference(x, w.transpose(1, 2), M_sizes)
+        torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
+        if backend != "default":
+            self.assertEqual(served_by, backend)
+        elif (
+            (G, N, K, M) in _BF16_GROUPED_STACKED_AITER_SHAPES
+            and is_aiter_enabled(op)
+            and _table_covers_device(routing)
+        ):
+            self.assertEqual(
+                served_by,
+                "aiter",
+                "the tuning table no longer routes this shape to aiter; replace "
+                "it in _BF16_GROUPED_STACKED_AITER_SHAPES with one it does",
+            )
+
+    @skipUnlessRocm()
+    @parameterized.expand(
+        [
+            ("stacked", BF16_GROUPED_STACKED_ROUTING),
+            ("grad", BF16_GROUPED_GRAD_ROUTING),
+        ]
+    )
+    def test_bf16_grouped_buckets_do_not_span_aiter_configs(
+        self, _name: str, routing: OpRouting
+    ) -> None:
+        # A bucket is timed at its bound only, so aiter must run one config for
+        # all of it; this fails if an aiter update moves its config switches.
+        if not is_aiter_enabled(routing.op) or not _table_covers_device(routing):
+            self.skipTest("requires the pinned aiter and a tuned device")
+        get_config = import_aiter_module(
+            "aiter.ops.triton._triton_kernels.gemm.grouped.gmm"
+        ).get_config
+        gfx, cu_num = device_key(torch.cuda.current_device())
+        bounds: dict[tuple[int, int, int], list[int]] = {}
+        for r in routing.table.rows:
+            if (r["gfx"], r["cu_num"]) == (gfx, str(cu_num)):
+                key = (int(r["G"]), int(r["N"]), int(r["K"]))
+                bounds.setdefault(key, []).append(int(r["M_max"]))
+        for (G, N, K), m_maxes in bounds.items():
+            lower = 1
+            for m_max in sorted(m_maxes):
+                self.assertEqual(
+                    get_config("gmm", lower, K, N, G),
+                    get_config("gmm", m_max, K, N, G),
+                    f"bucket {lower}..{m_max} of (G, N, K) = {(G, N, K)}",
+                )
+                lower = m_max + 1
 
     @skipUnlessRocm()
     def test_packed_large_operand_uses_tile_descriptors(self) -> None:
@@ -2514,6 +2655,70 @@ class BF16Tests(unittest.TestCase):
             )
             start += size
         torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
+
+    @skipUnlessRocm()
+    @parameterized.expand(
+        [
+            (*shape, backend)
+            for shape in (
+                (4, 512, 256, 1),  # one row
+                (8, 1024, 2048, 37),  # groups smaller than a tile
+                (16, 2880, 2880, 300),  # K == N: aiter cannot take it
+                (32, 7168, 4096, 100),  # in the tuning table, routed to MSLK
+                *_BF16_GROUPED_GRAD_AITER_SHAPES,
+            )
+            for backend in ("default", "mslk", "aiter")
+        ]
+    )
+    def test_grouped_gemm_dgrad_backends(
+        self, G: int, N: int, K: int, M: int, backend: str
+    ) -> None:
+        op, routing = BF16_GROUPED_GRAD_OP, BF16_GROUPED_GRAD_ROUTING
+        if backend == "aiter" and not is_aiter_enabled(op):
+            self.skipTest("requires the pinned aiter, enabled for the op")
+        torch.manual_seed(hash((G, N, K, M)))
+        m_sizes = _uneven_m_sizes(G, M, self.device)
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=self.device)
+        # The forward weight [G, K, N]; the op takes its [G, N, K] view.
+        w = torch.randn((G, K, N), dtype=torch.bfloat16, device=self.device)
+        out = torch.full(
+            (M * N,), float("nan"), dtype=torch.bfloat16, device=self.device
+        )
+        # A reduced num_sms on aiter becomes gmm's grid_dim.
+        num_sms = 64 if backend == "aiter" else None
+        args = (x, w.permute(0, 2, 1), m_sizes, out, num_sms)
+
+        with (
+            force_backend(op, backend)
+            if backend != "default"
+            else contextlib.nullcontext()
+        ):
+            served_by = routing.backend_for(*args)
+            # aiter warns when num_sms overrides its own grid.
+            with (
+                self.assertWarnsRegex(UserWarning, "grid dim with 64")
+                if served_by == "aiter" and num_sms is not None
+                else contextlib.nullcontext()
+            ):
+                actual = torch.ops.mslk.bf16bf16bf16_grouped_grad(*args)
+
+        self.assertEqual(actual.data_ptr(), out.data_ptr())
+        expected = _grouped_reference(x, w, m_sizes)
+        torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
+        if backend != "default":
+            # aiter cannot take K == N; such calls go to MSLK's kernel.
+            self.assertEqual(served_by, "mslk" if K == N else backend)
+        elif (
+            (G, N, K, M) in _BF16_GROUPED_GRAD_AITER_SHAPES
+            and is_aiter_enabled(op)
+            and _table_covers_device(routing)
+        ):
+            self.assertEqual(
+                served_by,
+                "aiter",
+                "the tuning table no longer routes this shape to aiter; replace "
+                "it in _BF16_GROUPED_GRAD_AITER_SHAPES with one it does",
+            )
 
     @parameterized.expand(
         [

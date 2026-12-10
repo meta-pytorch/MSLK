@@ -1590,28 +1590,18 @@ def grouped_gemm_wgrad(
 
 
 # ---------------------------------------------------------------------------
-# torch.library.impl registration — wire torch.ops.mslk.bf16bf16bf16_grouped_*
-# to the Triton functions on ROCm. The C++ schemas are declared under
+# torch.library.impl registration — wire the grouped wgrad op to Triton on
+# ROCm. The C++ schemas are declared under
 # #ifdef USE_ROCM in csrc/gemm/gemm_ops.cpp; this module is imported from
 # mslk/gemm/__init__.py so registration happens after the .so is loaded.
 # ---------------------------------------------------------------------------
 
 
-def _register_rocm_grad_ops() -> None:
+def _register_rocm_wgrad_op() -> None:
     import torch.library  # noqa: F401
 
     # PyTorch HIP builds surface the CUDA dispatch key for GPU kernels; keep
     # this on "CUDA" until PyTorch exposes a stable HIP/PrivateUse key.
-    @torch.library.impl("mslk::bf16bf16bf16_grouped_grad", "CUDA")
-    def _bf16_grouped_grad_impl(
-        X: torch.Tensor,
-        W: torch.Tensor,
-        M_sizes: torch.Tensor,
-        out: Optional[torch.Tensor] = None,
-        num_sms: Optional[int] = None,
-    ) -> torch.Tensor:
-        return grouped_gemm_dgrad(X, W, M_sizes, out=out, num_sms=num_sms)
-
     @torch.library.impl("mslk::bf16bf16bf16_grouped_wgrad", "CUDA")
     def _bf16_grouped_wgrad_impl(
         X: torch.Tensor,
@@ -1632,9 +1622,9 @@ def _register_rocm_grad_ops() -> None:
 # unit-test environments), defer to a later caller.
 if torch.version.hip is not None:
     try:
-        _register_rocm_grad_ops()
+        _register_rocm_wgrad_op()
     except Exception as exc:
         warnings.warn(
-            f"Deferring ROCm bf16bf16bf16_grouped_{{grad,wgrad}} registration: {exc}",
+            f"Deferring ROCm bf16bf16bf16_grouped_wgrad registration: {exc}",
             stacklevel=2,
         )
