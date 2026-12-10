@@ -1551,7 +1551,7 @@ class FP8Tests(unittest.TestCase):
                 )
 
 
-@skipUnlessGfxArch("gfx942", "gfx950")
+@skipUnlessGfxArch("gfx942", "gfx950", "gfx1250")
 @skipUnlessCudaCapability(9, 10)
 class FP8GroupwiseTests(unittest.TestCase):
     """Correctness tests for the FP8 groupwise GEMM kernel (f8f8bf16_groupwise).
@@ -1615,7 +1615,11 @@ class FP8GroupwiseTests(unittest.TestCase):
             quantize_fp8_group,
         )
 
-        if (preshuffle or torch.version.hip is not None) and not is_flydsl_available():
+        if (
+            (preshuffle or torch.version.hip is not None)
+            and not gfx_arch_in(("gfx1250",))
+            and not is_flydsl_available()
+        ):
             self.skipTest("FlyDSL not available")
 
         G = len(m_values)
@@ -1686,7 +1690,7 @@ class FP8GroupwiseTests(unittest.TestCase):
             quantize_fp8_group,
         )
 
-        if not is_flydsl_available():
+        if not gfx_arch_in(("gfx1250",)) and not is_flydsl_available():
             self.skipTest("FlyDSL not available")
 
         N = 256
