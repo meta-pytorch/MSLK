@@ -113,7 +113,9 @@ def _generate_test_cases() -> List[
     "Operators are only available on CUDA enabled machines",
 )
 @unittest.skipIf(
-    torch.version.cuda is None or torch.cuda.get_device_capability("cuda") < (9, 0),
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or torch.cuda.get_device_capability("cuda") < (9, 0),
     "Only support sm90+",
 )
 class FP8CorrectnessTest(unittest.TestCase):
