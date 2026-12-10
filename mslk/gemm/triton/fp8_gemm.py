@@ -15,6 +15,7 @@ import triton.language as tl  # @manual
 from mslk.gemm.triton.matmul_perf_model import early_config_prune, estimate_matmul_time
 from mslk.gemm.triton.utils import map_dtype_to_triton, TmaAutoTuneHelper
 from mslk.utils.device import is_hopper, supports_float8_fnuz
+from mslk.utils.triton.autotune import autotune
 from mslk.utils.triton.fp8_utils import get_fp8_constants, reinterpret_fp8_type
 from packaging import version
 from torch._tensor import Tensor
@@ -391,7 +392,7 @@ MINIMUM_BLOCK_N = min(c.kwargs["BLOCK_N"] for c in MATMUL_CONFIGS)
 MINIMUM_BLOCK_K = min(c.kwargs["BLOCK_K"] for c in MATMUL_CONFIGS)
 
 
-@triton.autotune(
+@autotune(
     configs=MATMUL_CONFIGS,
     prune_configs_by={
         "early_config_prune": prune_configs_h100_static,
@@ -540,7 +541,7 @@ def _kernel_matmul_fp8_row(
         tl.store(C, acc, mask=mask)
 
 
-@triton.autotune(
+@autotune(
     configs=MATMUL_CONFIGS
     + [
         Config(
@@ -691,7 +692,7 @@ def _kernel_matmul_fp8_row_no_fast_acc(
         tl.store(C, acc, mask=mask)
 
 
-@triton.autotune(
+@autotune(
     configs=MATMUL_CONFIGS,
     key=[
         "m_key",
@@ -846,7 +847,7 @@ def _kernel_matmul_fp8_row_imprecise_acc(
         tl.atomic_add(C, acc, mask=mask)
 
 
-@triton.autotune(
+@autotune(
     configs=[
         Config(
             {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 128, "SPLIT_K": 1},
@@ -1119,7 +1120,7 @@ def get_ws_configs() -> List[Config]:
     ]
 
 
-@triton.autotune(
+@autotune(
     configs=[
         Config(
             {
@@ -1725,7 +1726,7 @@ def prune_configs_block(configs, named_args, **kwargs):
     return pruned_configs
 
 
-@triton.autotune(
+@autotune(
     configs=MATMUL_CONFIGS,
     key=[
         "m_key",
@@ -1920,7 +1921,7 @@ def _kernel_matmul_fp8_block_fastacc(
         tl.atomic_add(c, acc, mask=mask)
 
 
-@triton.autotune(
+@autotune(
     configs=MATMUL_CONFIGS,
     key=[
         "m_key",
@@ -2576,7 +2577,7 @@ USED_MATMUL_NON_PERSISTENT_CONFIGS = (
 )
 
 
-@triton.autotune(
+@autotune(
     configs=USED_MATMUL_NON_PERSISTENT_CONFIGS,
     key=["M", "N", "K"],
     prune_configs_by={

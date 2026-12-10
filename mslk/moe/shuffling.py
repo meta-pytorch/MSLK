@@ -11,6 +11,7 @@ from typing import Optional, Union
 import torch
 import triton
 import triton.language as tl
+from mslk.utils.triton.autotune import autotune
 
 
 # Function APIs
@@ -250,7 +251,7 @@ _AMD_CONFIGS = [
 ]
 
 
-@triton.autotune(
+@autotune(
     configs=_AMD_CONFIGS if torch.version.hip else _NV_CONFIGS,
     key=[
         "COMBINE",

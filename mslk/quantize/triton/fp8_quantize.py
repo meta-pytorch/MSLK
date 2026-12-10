@@ -12,6 +12,7 @@ from typing import Dict, Optional, Tuple
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 from mslk.utils.triton.fp8_utils import get_fp8_constants
 from triton import Config  # @manual
 
@@ -407,7 +408,7 @@ def quantize_fp8_row_meta(
         return fake_out, fake_scale
 
 
-@triton.autotune(
+@autotune(
     configs=[
         Config({"BLOCK_SIZE": 512}),
         Config({"BLOCK_SIZE": 1024}),
@@ -787,7 +788,7 @@ def quantize_fp8_block_meta(
     return fake_out, fake_scale
 
 
-@triton.autotune(
+@autotune(
     configs=[
         Config({"GROUP_LOAD": 2}),
         Config({"GROUP_LOAD": 4}),
@@ -1083,7 +1084,7 @@ def quantize_fp8_group(
     return x_fp8.view(x_shape), 1 / x_scale  # pyre-ignore
 
 
-@triton.autotune(
+@autotune(
     configs=[Config({"BLOCK_M": 16, "BLOCK_K": 512, "NUM_STAGES": 2})],
     key=["M", "K"],
 )

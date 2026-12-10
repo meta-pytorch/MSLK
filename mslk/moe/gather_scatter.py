@@ -11,6 +11,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from mslk.utils.triton.autotune import autotune
 from mslk.utils.triton.fp8_utils import get_fp8_constants
 
 
@@ -526,7 +527,7 @@ def _mslk_scatter_add_dense_tokens(
         feature_offset += BLOCK_D_INNER
 
 
-@triton.autotune(
+@autotune(
     configs=[
         triton.Config({"BLOCK_D": 256}),
         triton.Config({"BLOCK_D": 512}),
@@ -669,7 +670,7 @@ _AMD_CONFIGS = [
 ]
 
 
-@triton.autotune(
+@autotune(
     configs=_AMD_CONFIGS if torch.version.hip else _NV_CONFIGS,
     restore_value=("out_tokens_ptr",),
     key=["EP", "E", "T_BUCKET", "D"],
