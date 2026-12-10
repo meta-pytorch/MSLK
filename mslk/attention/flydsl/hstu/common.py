@@ -15,8 +15,10 @@ and on FlyDSL ``Int32`` (:func:`device_ops`). Features are compile-time
 feature off.
 """
 
+import contextlib
+import os
 from dataclasses import dataclass
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Iterator, Tuple
 
 # Sequences must be shorter than this so id +/- _UNBOUNDED cannot overflow i32.
 _UNBOUNDED = 1 << 30
@@ -281,3 +283,18 @@ def seq_mask(
         ctx_on=ctx_on,
         full_attn_size=full,
     )
+
+
+@contextlib.contextmanager
+def aot_target(arch: str) -> Iterator[None]:
+    """Make FlyDSL's arch lookups return ``arch`` while AOT configs compile
+    (the build machine may have no GPU, or another one)."""
+    prev = os.environ.get("FLYDSL_GPU_ARCH")
+    os.environ["FLYDSL_GPU_ARCH"] = arch
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("FLYDSL_GPU_ARCH", None)
+        else:
+            os.environ["FLYDSL_GPU_ARCH"] = prev

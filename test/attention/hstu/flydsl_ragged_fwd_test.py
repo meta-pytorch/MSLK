@@ -693,6 +693,35 @@ def test_aot_cache_serves_real_calls(tmp_path):
     )
 
 
+_AOT_COMPILE_ON_OTHER_ARCH = """
+from mslk.attention.flydsl.hstu import ragged_fwd_aot as A
+for c in A.AOT_CONFIGS:
+    if (c["kernel"], c["head_dim"], c["num_heads"], c["mask"], c["scale_mode"], c["softmax"]) == (
+        "tiled", 64, 1, (False, False, False, False), "inv_n", False
+    ):
+        A.compile_aot_config(c, "gfx950")
+"""
+
+
+def test_aot_compiles_for_its_arch_on_another_machine(tmp_path):
+    """The build machine may have no GPU (FlyDSL then assumes gfx942) or
+    another one: AOT configs still compile for their own arch. gfx942 cannot
+    lower the gfx950 kernels, so compiling for the machine's arch aborts."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(
+        os.environ,
+        COMPILE_ONLY="1",
+        FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path),
+        FLYDSL_GPU_ARCH="gfx942",
+    )
+    subprocess.run(
+        [sys.executable, "-c", _AOT_COMPILE_ON_OTHER_ARCH], env=env, check=True
+    )
+
+
 @pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("dim", [128, 256])
 def test_reads_stay_inside_sequences(kernel, dim):
