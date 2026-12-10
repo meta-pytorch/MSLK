@@ -34,7 +34,13 @@ class LazyHstuImportTest(unittest.TestCase):
             "mslk.attention.dispatch.hstu_ragged",
             "mslk.attention.dispatch.hstu_cross",
             "mslk.attention.dispatch.hstu_grouped",
+            "mslk.attention.flydsl.hstu.cross_varlen",
+            "mslk.attention.flydsl.hstu.cross_fwd",
         ):
             importlib.import_module(module)
 
         self.assertEqual(_imported_backends(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

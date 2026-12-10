@@ -126,6 +126,10 @@ def _dense_generic_tile(
     device: torch.device,
     has_bias: bool = False,
 ):
+    # Short-query tile: single-wave 32-row Q tile for Lq <= 32.
+    # Halves the padding waste of short-query (Lq <= 32) attention.
+    if seq_len <= 32 and dtype_str in ("bf16", "f16"):
+        return 32, 64, "N32"
     if head_dim in (64, 128) and dtype_str in ("bf16", "f16"):
         main_blocks = batch * num_heads * ((seq_len + 127) // 128)
         if main_blocks < _dense_light_cu(device):
@@ -208,6 +212,87 @@ def _num_kv_splits_heuristic(
         if blocks * num_splits >= num_cu:
             break
     return num_splits
+
+
+# Short-query D=256 cross attention. Up to _NARROW_TILE_MAX_Q queries run one
+# wave per (batch, head) on the narrow KV tile, which fits _NARROW_TILE_WG_PER_CU
+# workgroups on a CU; longer queries run on the 64-key tile. The KV walk is
+# split while the grid is under _SHORT_Q_SPLITK_TARGET_WG workgroups, and in two
+# when the narrow grid spills a short tail past one full round (a longer tail
+# only pays with more keys).
+_SHORT_Q_SPLITK_MAX_Q = 64
+_SHORT_Q_SPLITK_TARGET_WG = 512
+_SHORT_Q_SPLITK_MAX = 8
+_NARROW_TILE_MAX_Q = 32
+_NARROW_TILE_WG_PER_CU = 4
+# (tail fraction of a round, KV tiles from which splitting it pays)
+_NARROW_TILE_TAILS = ((0.25, 4), (0.4, 16))
+# At head dim 128 the 64-key tile fits _WIDE_TILE_WG_PER_CU workgroups on a
+# CU; the narrow tile only pays once the grid needs more than one round of
+# them, or when all keys fit in one narrow tile.
+_WIDE_TILE_WG_PER_CU = 3
+_NARROW_TILE_N = 32
+
+
+def _narrow_kv_tile(
+    head_dim: int,
+    seqlen_q: int,
+    seqlen_kv: int,
+    blocks: int,
+    device: torch.device,
+) -> bool:
+    """Whether a one-wave short-query build takes the narrow KV tile."""
+    if (
+        seqlen_q > _NARROW_TILE_MAX_Q
+        or not _gpu_arch(device).startswith("gfx950")
+        or os.getenv("FLYDSL_FLASH_ATTN_FUNC_ENABLE_DMA", "0") == "1"
+        or os.getenv("FLYDSL_FLASH_ATTN_FUNC_ENABLE_PREFETCH3", "0") == "1"
+    ):
+        return False
+    if head_dim == 256:
+        return True
+    if head_dim != 128:
+        return False
+    return (
+        seqlen_kv <= _NARROW_TILE_N
+        or blocks > _WIDE_TILE_WG_PER_CU * _dense_light_cu(device)
+    )
+
+
+def short_q_kv_splits(
+    num_batches: int,
+    num_heads: int,
+    seqlen_q: int,
+    seqlen_kv: int,
+    head_dim: int,
+    device: torch.device,
+) -> int:
+    """KV splits for noncausal D=256 cross attention with short queries (1 = none)."""
+    blocks = num_batches * num_heads
+    if (
+        head_dim != 256
+        or seqlen_q > _SHORT_Q_SPLITK_MAX_Q
+        or blocks == 0
+        or not _gpu_arch(device).startswith("gfx950")
+    ):
+        return 1
+    kv_tiles = -(-seqlen_kv // _GENERIC_SPLITK_BLOCK_M)
+    want = -(-_SHORT_Q_SPLITK_TARGET_WG // blocks)
+    # Unsplit, FMHA runs these calls as varlen with the narrow tile; split, they
+    # run the dense kernel with 64-key tiles. Split only when the narrow grid
+    # ends in a short extra round.
+    if _narrow_kv_tile(head_dim, seqlen_q, seqlen_kv, blocks, device):
+        rounds = blocks / (_NARROW_TILE_WG_PER_CU * _dense_light_cu(device))
+        if any(
+            1 < rounds <= 1 + tail and kv_tiles >= min_tiles
+            for tail, min_tiles in _NARROW_TILE_TAILS
+        ):
+            want = max(want, 2)
+        limit = kv_tiles
+    else:
+        limit = kv_tiles // 2
+    splits = min(want, limit, _SHORT_Q_SPLITK_MAX)
+    return 1 << (splits.bit_length() - 1) if splits > 1 else 1
 
 
 # ── build-cache helpers ────────────────────────────────────────────────────
@@ -396,6 +481,10 @@ def _build_varlen_light(
     head_dim_qk: Optional[int] = None,
     head_dim_v: Optional[int] = None,
     has_dropout: bool = False,
+    block_m: int = 64,
+    flat_work_group_size: int = 128,
+    narrow_kv_tile: bool = False,
+    path_tag: str = "auto",
 ):
     """Build a lightweight packed-varlen launcher for short attention."""
     from .flash_attn_generic import build_flash_attn_func_module
@@ -411,8 +500,8 @@ def _build_varlen_light(
         num_kv_heads=num_kv_heads,
         cross_seqlen=cross_seqlen,
         varlen=True,
-        block_m=64,
-        flat_work_group_size=128,
+        block_m=block_m,
+        flat_work_group_size=flat_work_group_size,
         waves_per_eu=waves_per_eu,
         daz=daz,
         return_lse=return_lse,
@@ -421,6 +510,8 @@ def _build_varlen_light(
         gappy_kv=gappy_kv,
         num_kv_splits=num_kv_splits,
         has_dropout=has_dropout,
+        narrow_kv_tile=narrow_kv_tile,
+        path_tag=path_tag,
     )
 
 
@@ -2514,6 +2605,19 @@ def flydsl_flash_attn_func(
                     "(head_dim 64/128/256, f16/bf16)"
                 )
             if _prefer_light:
+                _vl_bm = 32 if Sq <= 32 else 64
+                _vl_narrow = (
+                    kv_seqstart is None
+                    and dropout_seed is None
+                    and _narrow_kv_tile(
+                        D,
+                        Sq,
+                        int(max_seqlen_kv) if cross else Sq,
+                        B * H,
+                        q.device,
+                    )
+                )
+                _vl_fwgs = _vl_bm * 2
                 exe = _build_varlen_light(
                     num_heads=H,
                     num_kv_heads=num_kv_heads,
@@ -2535,6 +2639,10 @@ def flydsl_flash_attn_func(
                     head_dim_qk=Dqk,
                     head_dim_v=Dv,
                     has_dropout=dropout_seed is not None,
+                    block_m=_vl_bm,
+                    flat_work_group_size=_vl_fwgs,
+                    narrow_kv_tile=_vl_narrow,
+                    path_tag="N32" if _vl_narrow else "auto",
                 )
             else:
                 exe = _build_varlen(
@@ -2630,7 +2738,17 @@ def flydsl_flash_attn_func(
                         _split_min_kv = _DROPOUT_SPLITK_MIN_KV
                     elif cross:
                         _split_min_kv = _CROSS_SPLITK_MIN_KV
-                    if (
+                    _short_q_splits = (
+                        short_q_kv_splits(B, H, Sq, Skv, D, q.device)
+                        if cross
+                        and not causal
+                        and not _has_dropout
+                        and dtype_str in ("bf16", "f16")
+                        else 1
+                    )
+                    if not _forced_generic_splits and _short_q_splits > 1:
+                        _gen_splits = _short_q_splits
+                    elif (
                         not _forced_generic_splits
                         and Skv >= _split_min_kv
                         and D in (64, 128, 256)

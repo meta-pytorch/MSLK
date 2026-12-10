@@ -210,24 +210,32 @@ def _run_priority_list(
     raise NotImplementedError(msg)
 
 
-def _should_use_aiter(inp: Inputs) -> bool:
-    """Check the AITER tuning table for this shape."""
+def _should_use_aiter(inp: Inputs, direction: str) -> bool:
+    """Whether the FMHA tuning table sends this dense call to AITER, for the
+    forward or the backward (``direction``). The table is tuned for 4-D calls
+    with no bias or a causal mask, without MQA/GQA, which reaches 4-D inputs as
+    an expanded key. A routing failure (table, parsing or runtime check) keeps
+    every later call on MSLK's backends for the process, with one warning."""
     global _aiter_routing_failed
-    if _aiter_routing_failed:
+    if _aiter_routing_failed or inp.query.ndim != 4:
+        return False
+    if inp.key.shape[2] > 1 and (inp.key.stride(2) == 0 or inp.value.stride(2) == 0):
+        return False
+    if type(inp.attn_bias) not in (
+        type(None),
+        attn_bias.LowerTriangularMask,
+        attn_bias.LowerTriangularFromBottomRightMask,
+    ):
         return False
     try:
         from mslk.attention.dispatch.fmha import should_use_aiter
 
-        causal = inp.attn_bias is not None and type(inp.attn_bias).__name__ in (
-            "LowerTriangularMask",
-            "LowerTriangularFromBottomRightMask",
-        )
         return should_use_aiter(
+            direction=direction,
             head_dim=inp.query.shape[-1],
             dtype=inp.query.dtype,
-            num_heads=inp.query.shape[-2] if inp.query.ndim == 4 else 1,
-            num_kv_heads=inp.key.shape[-2] if inp.key.ndim == 4 else 1,
-            causal=causal,
+            causal=inp.attn_bias is not None,
+            batch_heads=inp.query.shape[0] * inp.query.shape[2],
             seqlen=inp.query.shape[1],
             seqlen_kv=inp.key.shape[1],
             device=inp.device,
@@ -263,7 +271,7 @@ def _dispatch_fw_priority_list(
                 flydsl.FwOp,
             ]
         )
-        if _should_use_aiter(inp):
+        if _should_use_aiter(inp, "fwd"):
             priority_list_ops.appendleft(rocm_aiter.FwOp)
     # pyrefly: ignore [bad-argument-type]
     priority_list_ops.append(triton_splitk.FwOp)
@@ -345,7 +353,7 @@ def _dispatch_bw(
             ck.BwOp,
             flydsl.BwOp,
         ]
-        if _should_use_aiter(inp):
+        if _should_use_aiter(inp, "bwd"):
             priority_list_ops.insert(0, rocm_aiter.BwOp)
 
     # NOTE: If we have a variable seqlen `attn_bias`, we need to get a BW pass

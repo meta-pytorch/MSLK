@@ -120,6 +120,7 @@ __configure_mslk_test_cuda () {
     ./moe/*.py
   )
   export explicitly_enabled_tests=()
+  export no_aiter_tests=()
 }
 
 __configure_mslk_test_rocm () {
@@ -159,8 +160,33 @@ __configure_mslk_test_rocm () {
   )
   export explicitly_enabled_tests=(
     ./attention/fmha/flydsl_backward_gfx950_test.py
+    ./attention/fmha/aiter_fmha_test.py
     ./attention/flydsl/pa_decode_fp8_test.py
     ./attention/dispatch_test.py
+    ./attention/fmha/flydsl_backward_graph_test.py
+    ./attention/fmha/flydsl_backward_large_test.py
+    ./attention/fmha/flydsl_forward_short_query_test.py
+    ./attention/hstu/aiter_backend_test.py
+    ./attention/hstu/api_test.py
+    ./attention/hstu/dispatch_test.py
+    ./attention/hstu/flydsl_common_test.py
+    ./attention/hstu/flydsl_cross_varlen_test.py
+    ./attention/hstu/flydsl_grouped_bwd_test.py
+    ./attention/hstu/flydsl_grouped_test.py
+    ./attention/hstu/flydsl_ragged_bwd_test.py
+    ./attention/hstu/flydsl_ragged_fwd_test.py
+    ./attention/hstu/lazy_import_test.py
+    ./attention/hstu/mslk_backend_test.py
+    ./attention/hstu/reference_test.py
+    ./attention/sdpa/sdpa_test.py
+  )
+  # aiter is optional: run the ops that route to it once more with it switched
+  # off, so MSLK's own paths are tested as users without aiter get them.
+  export no_aiter_tests=(
+    ./aiter/routing_test.py
+    ./attention/fmha/aiter_fmha_test.py
+    ./attention/hstu/*_test.py
+    ./attention/sdpa/sdpa_test.py
   )
 }
 
@@ -297,6 +323,19 @@ __run_mslk_tests_in_directory () {
     else
       return 1
     fi
+
+    for pattern in "${no_aiter_tests[@]}"; do
+      # shellcheck disable=SC2053
+      if [[ "$test_file" == $pattern ]]; then
+        echo "[TEST] Running again with aiter switched off: ${test_file}"
+        if (export MSLK_DISABLE_AITER=1; run_python_test "${env_name}" "${test_file}"); then
+          echo ""
+        else
+          return 1
+        fi
+        break
+      fi
+    done
   done
 }
 
