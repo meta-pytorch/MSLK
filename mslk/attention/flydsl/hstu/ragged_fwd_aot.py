@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Tuple
 
 import torch
 
-from .common import LOWER, MaskSpec
+from .common import aot_target, LOWER, MaskSpec
 
 AOT_ARCHS: List[str] = ["gfx950"]
 
@@ -83,6 +83,13 @@ def _spec(mask: Tuple[bool, bool, bool, bool]) -> MaskSpec:
 
 
 def compile_aot_config(config: Dict[str, Any], arch: str) -> None:
+    # FlyDSL reads the arch it compiles for from the machine; the build machine
+    # may have no GPU (FlyDSL then assumes gfx942) or another one.
+    with aot_target(arch):
+        _compile_aot_config(config, arch)
+
+
+def _compile_aot_config(config: Dict[str, Any], arch: str) -> None:
     import flydsl.compiler as flyc  # pyre-ignore[21]
     import flydsl.expr as fx  # pyre-ignore[21]
     from flydsl.compiler.kernel_function import CompilationContext  # pyre-ignore[21]
