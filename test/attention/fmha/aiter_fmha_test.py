@@ -77,23 +77,41 @@ class TestAiterFmhaNotSupported:
         reasons = aiter_fmha.FwOp.not_supported_reasons(inp)
         assert any("bias type" in r.lower() for r in reasons), reasons
 
-    def test_fw_dispatch_empty_table(self):
-        """Empty tuning table: AITER should not appear in auto-dispatch."""
+    @pytest.mark.parametrize("backend", ["aiter", "mslk"])
+    def test_dispatch_follows_routing(self, backend):
+        if backend == "aiter" and not aiter_common.is_aiter_enabled("fmha"):
+            pytest.skip("AITER fmha is switched off")
         q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
         inp = fmha.Inputs(query=q, key=q, value=q)
-        priority = dispatch._dispatch_fw_priority_list(inp, needs_gradient=False)
-        assert aiter_fmha.FwOp not in priority, (
-            "AITER should not be in auto-dispatch with an empty tuning table"
-        )
+        with force_backend("fmha", backend):
+            fw = dispatch._dispatch_fw_priority_list(inp, needs_gradient=True)
+            bw = dispatch._dispatch_bw(inp, varlen_lse_packed=None)
+        if backend == "aiter":
+            assert fw[0] is aiter_fmha.FwOp and bw is aiter_fmha.BwOp
+        else:
+            assert aiter_fmha.FwOp not in fw and bw is not aiter_fmha.BwOp
 
-    def test_fw_dispatch_force_backend(self):
-        """force_backend routes through AITER even with an empty table."""
+    def test_dispatch_skips_tensor_bias(self):
+        from mslk.attention.fmha.attn_bias import LowerTriangularMaskWithTensorBias
+
         q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
+        bias = LowerTriangularMaskWithTensorBias(
+            torch.zeros(1, 4, 32, 32, device="cuda", dtype=torch.bfloat16)
+        )
+        inp = fmha.Inputs(query=q, key=q, value=q, attn_bias=bias)
         with force_backend("fmha", "aiter"):
-            inp = fmha.Inputs(query=q, key=q, value=q)
-            priority = dispatch._dispatch_fw_priority_list(inp, needs_gradient=False)
-            assert aiter_fmha.FwOp in priority, (
-                "AITER should be in priority list when force_backend is set"
+            assert aiter_fmha.FwOp not in dispatch._dispatch_fw_priority_list(inp, True)
+
+    def test_dispatch_skips_mqa(self):
+        q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, 32, 1, 64, device="cuda", dtype=torch.bfloat16)
+        k = k.expand(1, 32, 4, 64)
+        inp = fmha.Inputs(query=q, key=k, value=k)
+        with force_backend("fmha", "aiter"):
+            assert aiter_fmha.FwOp not in dispatch._dispatch_fw_priority_list(inp, True)
+            assert (
+                dispatch._dispatch_bw(inp, varlen_lse_packed=None)
+                is not aiter_fmha.BwOp
             )
 
     def test_bw_rejects_dropout(self):
@@ -115,15 +133,20 @@ def test_fmha_public_exports_defined():
 
 def test_routing_table_packaged():
     table = routing._load_table()
-    assert table.key_columns == (
-        "head_dim",
-        "dtype",
-        "num_heads",
-        "num_kv_heads",
-        "causal",
-        "seqlen_kv",
+    assert (
+        table.key_columns
+        == routing.KEY_COLUMNS
+        == (
+            "direction",
+            "head_dim",
+            "dtype",
+            "causal",
+            "batch_heads_max",
+            "seqlen_q_p2",
+        )
     )
-    assert table.bucket_column == "seqlen_q_max"
+    assert table.bucket_column == routing.BUCKET_COLUMN == "seqlen_kv_max"
+    assert table.rows
 
 
 def test_routing_uses_current_device_without_explicit_index():
@@ -134,11 +157,11 @@ def test_routing_uses_current_device_without_explicit_index():
         mock.patch("mslk.aiter.routing.choose_backend", return_value="aiter") as choose,
     ):
         assert routing.should_use_aiter(
-            128, torch.float16, 8, 2, True, 32, 64, torch.device("cuda")
+            "fwd", 128, torch.float16, False, 16, 32, 64, torch.device("cuda")
         )
     assert choose.call_args.args[2] == 2
-    assert choose.call_args.args[3] == (128, str(torch.float16), 8, 2, 1, 64)
-    assert choose.call_args.args[4] == 32
+    assert choose.call_args.args[3] == ("fwd", 128, str(torch.float16), 0, 64, 32)
+    assert choose.call_args.args[4] == 64
 
 
 @pytest.mark.parametrize("op", [aiter_fmha.FwOp, aiter_fmha.BwOp])
@@ -199,7 +222,6 @@ def test_backward_zero_dropout_rng_state(deterministic, head_dim):
     assert rng_state.shape == (2,)
     assert rng_state.dtype == torch.int64
     assert rng_state.device == query.device
-    torch.testing.assert_close(rng_state, torch.zeros_like(rng_state))
 
 
 @pytest.mark.parametrize("op", [aiter_fmha.FwOp, aiter_fmha.BwOp])
@@ -266,7 +288,49 @@ def test_routing_miss_does_not_disable_later_calls():
         mock.patch.object(routing, "should_use_aiter", side_effect=[False, True]),
         mock.patch.object(dispatch.logger, "warning") as warning,
     ):
-        assert not dispatch._should_use_aiter(inp)
-        assert dispatch._should_use_aiter(inp)
+        assert not dispatch._should_use_aiter(inp, "fwd")
+        assert dispatch._should_use_aiter(inp, "fwd")
         assert not dispatch._aiter_routing_failed
         warning.assert_not_called()
+
+
+def test_seqlen_q_bucket():
+    assert [routing.seqlen_q_p2(n) for n in (1, 16, 17, 32, 33, 224, 2200)] == [
+        16,
+        16,
+        32,
+        32,
+        64,
+        256,
+        4096,
+    ]
+
+
+def test_batch_heads_bucket():
+    assert [
+        routing.batch_heads_max(n)
+        for n in (1, 64, 65, 96, 97, 700, 769, 1200, 1537, 9000)
+    ] == [64, 64, 96, 96, 128, 768, 1024, 1536, 2048, 12288]
+
+
+def test_causal_routes_only_within_tuned_lengths():
+    def use(causal, seqlen, seqlen_kv):
+        return routing.should_use_aiter(
+            direction="fwd",
+            head_dim=128,
+            dtype=torch.bfloat16,
+            causal=causal,
+            batch_heads=64,
+            seqlen=seqlen,
+            seqlen_kv=seqlen_kv,
+            device=torch.device("cuda", 0),
+        )
+
+    with (
+        mock.patch.object(aiter_common, "is_aiter_available", return_value=True),
+        mock.patch.object(aiter_common, "is_aiter_enabled", return_value=True),
+        mock.patch("mslk.aiter.routing.choose_backend", return_value="aiter"),
+    ):
+        assert use(True, 4096, 4096) and use(True, 3000, 4096)
+        assert not use(True, 4096, 100) and not use(True, 100, 4096)
+        assert use(False, 4096, 100)

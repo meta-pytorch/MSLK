@@ -141,3 +141,67 @@ class TestSdpaAtenOverride:
 
         assert callable(enable_aten_override)
         assert callable(disable_aten_override)
+
+
+def _in_layout(t: torch.Tensor, layout: str) -> torch.Tensor:
+    """[B, H, L, E] values stored as [B, H, L, E] ("bhld") or [B, L, H, E] ("blhd")."""
+    if layout == "bhld":
+        return t.contiguous()
+    return t.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def test_fold_heads_counts_copies():
+    from mslk.attention.sdpa._ops import _fold_heads
+
+    B, H, L, E = 2, 3, 5, 8
+    bhld = torch.empty(B, H, L, E)
+    blhd = torch.empty(B, L, H, E).transpose(1, 2)
+    # [B, H, L, E] strides, but every other element along E: both layouts copy.
+    spread = torch.empty(2 * B * H * L * E).as_strided(
+        (B, H, L, E), (H * L * E, L * E, E, 2)
+    )
+    assert _fold_heads(bhld, bhld, bhld)
+    assert not _fold_heads(blhd, blhd, blhd)
+    assert _fold_heads(bhld, bhld, blhd)
+    assert not _fold_heads(spread, spread, blhd)
+
+
+@skip_no_cuda
+class TestSdpaLayouts:
+    @pytest.mark.parametrize("qkv_layout", ["bhld", "blhd"])
+    @pytest.mark.parametrize("grad_layout", ["bhld", "blhd"])
+    @pytest.mark.parametrize(
+        "Lq,Lkv,is_causal", [(16, 100, False), (48, 48, True), (32, 96, False)]
+    )
+    def test_aten_override(self, qkv_layout, grad_layout, Lq, Lkv, is_causal):
+        from mslk.attention.sdpa import disable_aten_override, enable_aten_override
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        B, H, D = 3, 2, 96
+        g = torch.Generator(device="cuda").manual_seed(0)
+
+        def rand(L):
+            t = torch.randn(B, H, L, D, device="cuda", generator=g)
+            return _in_layout(t.to(torch.bfloat16), qkv_layout).requires_grad_(True)
+
+        Q, K, V = rand(Lq), rand(Lkv), rand(Lkv)
+        grad = _in_layout(
+            torch.randn(B, H, Lq, D, device="cuda", generator=g).to(torch.bfloat16),
+            grad_layout,
+        )
+        enable_aten_override()
+        try:
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    Q, K, V, is_causal=is_causal
+                )
+                dQ, dK, dV = torch.autograd.grad(out, (Q, K, V), grad)
+        finally:
+            disable_aten_override()
+
+        refs = [t.detach().float().requires_grad_(True) for t in (Q, K, V)]
+        ref_out = _ref_sdpa(*refs, is_causal=is_causal)
+        ref_out.backward(grad.float())
+        torch.testing.assert_close(out.float(), ref_out, atol=0.03, rtol=0.02)
+        for got, ref in zip((dQ, dK, dV), refs):
+            torch.testing.assert_close(got.float(), ref.grad, atol=0.05, rtol=0.03)
