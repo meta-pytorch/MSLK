@@ -15,6 +15,7 @@ import os
 import unittest
 from unittest import mock
 
+import torch
 from mslk.aiter import common
 
 PINNED: str = common.pinned_version()
@@ -64,6 +65,41 @@ class AiterCommonTest(unittest.TestCase):
 
     def test_unavailable_when_not_installed(self) -> None:
         self.assertFalse(self._available(None))
+
+    def test_compile_without_installed_aiter(self) -> None:
+        def step(x: torch.Tensor) -> torch.Tensor:
+            if common.is_aiter_available():
+                return x * 2
+            return x + 1
+
+        with (
+            mock.patch.object(torch.version, "hip", "7.2"),
+            mock.patch.object(common, "AITER_DIST", "mslk-no-such-aiter-distribution"),
+        ):
+            compiled = torch.compile(step, backend="eager", fullgraph=True)
+            x = torch.arange(4)
+            torch.testing.assert_close(compiled(x), x + 1)
+            torch.testing.assert_close(compiled(x + 2), x + 3)
+
+    def test_compile_with_installed_aiter(self) -> None:
+        def step(x: torch.Tensor) -> torch.Tensor:
+            if common.is_aiter_available():
+                return x * 2
+            return x + 1
+
+        with (
+            mock.patch.object(torch.version, "hip", "7.2"),
+            mock.patch.object(
+                common.importlib.metadata, "version", return_value=PINNED
+            ),
+            mock.patch.object(
+                common.importlib.util, "find_spec", return_value=object()
+            ),
+        ):
+            compiled = torch.compile(step, backend="eager", fullgraph=True)
+            x = torch.arange(4)
+            torch.testing.assert_close(compiled(x), x * 2)
+            torch.testing.assert_close(compiled(x + 2), (x + 2) * 2)
 
     def test_unavailable_without_rocm(self) -> None:
         self.assertFalse(self._available(PINNED, hip=None))

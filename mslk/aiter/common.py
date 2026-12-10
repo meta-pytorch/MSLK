@@ -88,6 +88,7 @@ def installed_version() -> Optional[str]:
 
 
 @functools.lru_cache(maxsize=1)
+@torch.compiler.assume_constant_result
 def is_aiter_available() -> bool:
     """True when MSLK may use the installed aiter at all; decided once per process."""
     if torch.version.hip is None:

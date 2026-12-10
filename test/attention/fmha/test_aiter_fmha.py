@@ -151,6 +151,32 @@ def test_aiter_unavailable_on_non_rocm(op):
             aiter_common.reset()
 
 
+def test_compiled_rocm_dispatch_without_aiter():
+    def step(query: torch.Tensor) -> torch.Tensor:
+        inp = fmha.Inputs(query=query, key=query, value=query)
+        priority = dispatch._dispatch_fw_priority_list(inp, needs_gradient=True)
+        if aiter_fmha.FwOp in priority:
+            return query * 2
+        return query + 1
+
+    with (
+        mock.patch("torch.version.cuda", None),
+        mock.patch("torch.version.hip", "7.2"),
+        mock.patch.object(
+            aiter_common, "AITER_DIST", "mslk-no-such-aiter-distribution"
+        ),
+        mock.patch.object(dispatch, "_aiter_routing_failed", False),
+    ):
+        aiter_common.reset()
+        try:
+            compiled = torch.compile(step, backend="eager", fullgraph=True)
+            query = torch.ones(1, 2, 1, 8, dtype=torch.float16)
+            torch.testing.assert_close(compiled(query), query + 1)
+            torch.testing.assert_close(compiled(query + 1), query + 2)
+        finally:
+            aiter_common.reset()
+
+
 @pytest.mark.parametrize("op", [aiter_fmha.FwOp, aiter_fmha.BwOp])
 @pytest.mark.parametrize("probe", ["is_aiter_available", "is_aiter_enabled"])
 @pytest.mark.parametrize(
