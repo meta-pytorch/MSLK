@@ -30,7 +30,7 @@ import torch._utils_internal  # noqa: E402
 torch._utils_internal.REQUIRES_SET_PYTHON_MODULE = False
 
 import torch  # noqa: E402
-from mslk.utils.device import gfx_arch_in  # noqa: E402
+from mslk.utils.device import gfx_arch_in, supports_float8_fnuz  # noqa: E402
 
 from . import _meta  # noqa: F401, E402
 
@@ -144,6 +144,53 @@ if torch.version.hip is not None:
         except ImportError:
             return None
 
+    def _groupwise_grouped_gfx1250(
+        XQ: torch.Tensor,
+        WQ: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        M_sizes: torch.Tensor,
+        *,
+        b_preshuffled: bool = False,
+    ) -> torch.Tensor:
+        """Use the existing Triton kernel with the grouped block-scale contract."""
+        assert XQ.ndim == 2, f"XQ must be [TotalM, K], got {XQ.shape}"
+        assert WQ.ndim == 3, f"WQ must be [G, N, K], got {WQ.shape}"
+        assert M_sizes.ndim == 1, f"M_sizes must be [G], got {M_sizes.shape}"
+        total_m, k = XQ.shape
+        groups, n, weight_k = WQ.shape
+        assert weight_k == k, f"K mismatch: XQ K={k}, WQ K={weight_k}"
+        assert M_sizes.shape[0] == groups, (
+            f"M_sizes length {M_sizes.shape[0]} must equal G={groups}"
+        )
+        expected_fp8 = (
+            torch.float8_e4m3fnuz if supports_float8_fnuz() else torch.float8_e4m3fn
+        )
+        assert XQ.dtype == expected_fp8, f"XQ must be {expected_fp8}, got {XQ.dtype}"
+        assert WQ.dtype == expected_fp8, f"WQ must be {expected_fp8}, got {WQ.dtype}"
+        assert M_sizes.dtype == torch.int64, (
+            f"M_sizes must be int64, got {M_sizes.dtype}"
+        )
+        if total_m == 0 or n == 0 or k == 0 or groups == 0:
+            return torch.zeros((total_m, n), dtype=torch.bfloat16, device=XQ.device)
+        # Keep the original block-scaled API's rejection of partial scale blocks.
+        if k % 128:
+            raise ValueError(f"scale_block_k=128 must divide K={k}")
+        if n % 128:
+            raise ValueError(f"scale_block_n=128 must divide N={n}")
+        if b_preshuffled:
+            # Invert preshuffle_b_mfma's N0,K0,KLane,NLane,KPack layout.
+            WQ = (
+                WQ.reshape(groups, n // 16, k // 64, 4, 16, 16)
+                .permute(0, 1, 4, 2, 3, 5)
+                .contiguous()
+                .reshape(groups, n, k)
+            )
+        from .triton.fp8_groupwise_grouped_gemm import matmul_f8f8bf16_groupwise_grouped
+
+        # x_scale remains in quantize_fp8_group's packed per-group block layout.
+        return matmul_f8f8bf16_groupwise_grouped(XQ, WQ, x_scale, w_scale, M_sizes)
+
     if hasattr(torch.ops, "mslk") and hasattr(torch.ops.mslk, "f8f8bf16_groupwise"):
         # Arbitrated the same way as the grouped op below: FlyDSL where it is
         # opted into, Triton otherwise.
@@ -152,6 +199,10 @@ if torch.version.hip is not None:
             # Both conditions matter: FlyDSL reports itself available on the
             # RDNA parts, where this op's kernels cannot run, so the module is
             # asked whether it can serve this GPU rather than merely imported.
+            if gfx_arch_in(("gfx1250",)):
+                from .triton.fp8_groupwise_gemm import matmul_f8f8bf16_groupwise
+
+                return matmul_f8f8bf16_groupwise
             mod = _flydsl_gemm_module("fp8_groupwise_gemm")
             if mod is not None and mod.is_supported():
                 return mod.matmul_f8f8bf16_groupwise
@@ -200,6 +251,8 @@ if torch.version.hip is not None:
                 w_scale: torch.Tensor,
                 M_sizes: torch.Tensor,
             ) -> torch.Tensor:
+                if gfx_arch_in(("gfx1250",)):
+                    return _groupwise_grouped_gfx1250(XQ, WQ, x_scale, w_scale, M_sizes)
                 return _groupwise_grouped_impl()(XQ, WQ, x_scale, w_scale, M_sizes)
 
         except RuntimeError:
@@ -222,6 +275,10 @@ if torch.version.hip is not None:
                 w_scale: torch.Tensor,
                 M_sizes: torch.Tensor,
             ) -> torch.Tensor:
+                if gfx_arch_in(("gfx1250",)):
+                    return _groupwise_grouped_gfx1250(
+                        XQ, WQ, x_scale, w_scale, M_sizes, b_preshuffled=True
+                    )
                 mod = _flydsl_gemm_module("fp8_groupwise_grouped_gemm")
                 if mod is None:
                     raise RuntimeError(
