@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# pyre-unsafe
+
 """Seeded input generators and tolerances shared by the HSTU attention tests.
 
 Each ``make_*_inputs`` returns the keyword arguments of the matching reference

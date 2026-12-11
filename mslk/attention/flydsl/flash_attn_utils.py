@@ -21,6 +21,7 @@ about the emitted IR/ISA -- it only removes the duplication.
 import math as host_math
 import os
 from dataclasses import dataclass
+from typing import Optional
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -1304,6 +1305,30 @@ def _store_splitk_ml_row(
     _ws_store_f32(l_row, local_ml_idx, lrow_rsrc, cache_modifier)
 
 
+_NUM_XCDS = 8
+
+
+def _xcd_remap_3d():
+    """(x, y, z) block indices after giving each of the XCDs (which take
+    workgroups round-robin in dispatch order) a contiguous range of the
+    x-fastest linear order."""
+    nx = fx.Index(gpu.grid_dim.x)
+    ny = fx.Index(gpu.grid_dim.y)
+    total = nx * ny * fx.Index(gpu.grid_dim.z)
+    pid = fx.Index(gpu.block_idx.x) + nx * (
+        fx.Index(gpu.block_idx.y) + ny * fx.Index(gpu.block_idx.z)
+    )
+    n_xcd = fx.Index(_NUM_XCDS)
+    per_xcd = (total + n_xcd - fx.Index(1)) // n_xcd
+    tall = total % n_xcd
+    tall = (tall == fx.Index(0)).select(n_xcd, tall)
+    xcd = pid % n_xcd
+    local = pid // n_xcd
+    short_base = tall * per_xcd + (xcd - tall) * (per_xcd - fx.Index(1))
+    logical = (xcd < tall).select(xcd * per_xcd, short_base) + local
+    return logical % nx, (logical // nx) % ny, logical // (nx * ny)
+
+
 def _init_dualwave_thread_mapping(ctx):
     """Set block/wave/lane/head indices on a dualwave-style context.
 
@@ -1311,7 +1336,13 @@ def _init_dualwave_thread_mapping(ctx):
     traits = ctx.traits
     ctx.h_idx = fx.Index(gpu.block_idx.x)
     ctx.q_block_idx = fx.Index(gpu.block_idx.y)
-    if const_expr(traits.SPLITK):
+    if const_expr(getattr(traits, "XCD_REMAP", False) and not traits.SPLITK):
+        h_idx, q_block_idx, batch_idx = _xcd_remap_3d()
+        ctx.h_idx = h_idx
+        ctx.q_block_idx = q_block_idx
+        ctx.batch_idx = batch_idx
+        ctx.split_idx = None
+    elif const_expr(traits.SPLITK):
         ctx.bz_idx = fx.Index(gpu.block_idx.z)
         ctx.batch_idx = ctx.bz_idx // traits.NUM_KV_SPLITS
         ctx.split_idx = ctx.bz_idx % traits.NUM_KV_SPLITS
@@ -1477,6 +1508,9 @@ class FlashAttnGenericTraits:
     ENABLE_GFX942_DMA: bool
     ENABLE_GFX942_KV_GPFETCH: bool
     ENABLE_WAVE_SPLITK: bool
+    # Each wave walks one K_SUB_N column half of a tile (wave split-K or a
+    # narrow tile).
+    HALF_TILE: bool
     ENABLE_GFX942_VEC_K: bool
     V_PERM_TR: bool
     K_VEC_SIZE: int
@@ -1592,6 +1626,7 @@ class FlashAttnGenericTraits:
             self.ENABLE_GFX942_DMA,
             self.ENABLE_GFX942_KV_GPFETCH,
             self.ENABLE_WAVE_SPLITK,
+            self.HALF_TILE,
             self.ENABLE_GFX942_VEC_K,
             self.V_PERM_TR,
             self.K_VEC_SIZE,
@@ -1638,10 +1673,17 @@ def _make_flash_attn_generic_traits(
     paged_pid_regs=False,
     head_dim_qk=None,
     head_dim_v=None,
+    force_dma=False,
+    narrow_kv_tile=False,
 ):
-    """Build compile-time traits for ``flash_attn_generic``."""
-    block_n = 64
+    """Build compile-time traits for ``flash_attn_generic``.
+
+    ``force_dma`` turns on the gfx950 global->LDS DMA for K/V at any path
+    (by default only N128 has it)."""
     k_sub_n = 32
+    # A narrow tile is one K_SUB_N-wide column half: half the K/V LDS, so twice
+    # the workgroups fit on a CU when LDS bounds occupancy (D=256, one wave).
+    block_n = k_sub_n if narrow_kv_tile else 64
     warp_size = 64
     head_dim_qk = head_dim if head_dim_qk is None else int(head_dim_qk)
     head_dim_v = head_dim if head_dim_v is None else int(head_dim_v)
@@ -1713,6 +1755,7 @@ def _make_flash_attn_generic_traits(
                 has_lds_load_b128
                 and (
                     path == "N128"
+                    or force_dma
                     or (os.getenv("FLYDSL_FLASH_ATTN_FUNC_ENABLE_DMA", "0") == "1")
                 )
             )
@@ -1767,6 +1810,21 @@ def _make_flash_attn_generic_traits(
     # with paged GQA packing, which paged inputs never combine with them: paged
     # rejects bias, and paged dropout disables GQA packing.
     assert not (enable_wave_splitk and (has_bias or has_dropout))
+    if narrow_kv_tile and (
+        path != "N32"
+        or paged
+        or has_bias
+        or has_dropout
+        or enable_dma
+        or enable_prefetch_3buf
+        or enable_gfx942_kv_gpfetch
+        or enable_wave_splitk
+    ):
+        raise ValueError(
+            "narrow_kv_tile needs the plain N32 path without paging, bias, "
+            "dropout, DMA, prefetch or wave split-K"
+        )
+    half_tile = enable_wave_splitk or bool(narrow_kv_tile)
     enable_gfx942_vec_k = (
         gpu_arch.startswith("gfx942")
         and enable_dma
@@ -2004,6 +2062,7 @@ def _make_flash_attn_generic_traits(
         ENABLE_GFX942_DMA=enable_gfx942_dma,
         ENABLE_GFX942_KV_GPFETCH=enable_gfx942_kv_gpfetch,
         ENABLE_WAVE_SPLITK=enable_wave_splitk,
+        HALF_TILE=half_tile,
         ENABLE_GFX942_VEC_K=enable_gfx942_vec_k,
         V_PERM_TR=v_perm_tr,
         K_VEC_SIZE=k_vec_size,
@@ -2098,6 +2157,15 @@ class DualwaveSwpTraits:
     NEG_INF_F32_BITS: int
     LGKMCNT_0_ONLY: int
     RETURN_LSE: bool
+    # Softmax scale; None is 1/sqrt(HEAD_DIM).
+    SM_SCALE: Optional[float] = None
+    # Varlen only: store the LSE base 2, packed per query token ([T_q, H]),
+    # instead of natural-log [B, H, seq_len].
+    LSE_PACKED_LOG2: bool = False
+    # Remap workgroups so each XCD (L2) gets a contiguous range of
+    # (head, q block, batch) tiles: a sequence's q blocks then share its K/V
+    # in one L2 instead of fetching it once per XCD.
+    XCD_REMAP: bool = False
 
     @property
     def cache_tag(self):
@@ -2106,6 +2174,9 @@ class DualwaveSwpTraits:
             # emitted code, so it must key the compiled-kernel cache.
             ASYNC_LDS,
             self.RETURN_LSE,
+            self.SM_SCALE,
+            self.LSE_PACKED_LOG2,
+            self.XCD_REMAP,
             self.NUM_HEADS_Q,
             self.NUM_HEADS_KV,
             self.HEAD_DIM,
@@ -2146,8 +2217,16 @@ def _make_dualwave_swp_traits(
     kv_cache_layout="linear",
     kv_vectorized=None,
     return_lse=False,
+    sm_scale=None,
+    lse_packed_log2=False,
+    xcd_remap=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits."""
+    # The split-K combine writes the natural-log [B, H, S] LSE itself.
+    assert not lse_packed_log2 or (varlen and int(num_kv_splits) == 1)
+    # The softmax takes the row max before scaling, so the scale must be > 0.
+    assert sm_scale is None or sm_scale > 0, f"sm_scale must be > 0, got {sm_scale}"
+
     # Tile shape and wave geometry follow the gfx950 dual-wave 8-wave CTA.
     block_m = 256
     block_n = 64
@@ -2296,6 +2375,9 @@ def _make_dualwave_swp_traits(
         NEG_INF_F32_BITS=0xFF800000,
         LGKMCNT_0_ONLY=0xC07F,
         RETURN_LSE=bool(return_lse),
+        SM_SCALE=None if sm_scale is None else float(sm_scale),
+        LSE_PACKED_LOG2=bool(lse_packed_log2),
+        XCD_REMAP=bool(xcd_remap),
     )
 
 
@@ -2637,6 +2719,9 @@ class GenericFlashAttnContext:
             # K_SUB_N-wide column half of each tile it walks.
             self.wave_q_offset = fx.Index(0)
             self.wave_kv_half = self.wave_id
+        elif const_expr(traits.HALF_TILE):
+            self.wave_q_offset = self.wave_id * traits.ROWS_PER_WAVE
+            self.wave_kv_half = fx.Index(0)
         else:
             self.wave_q_offset = self.wave_id * traits.ROWS_PER_WAVE
             self.wave_kv_half = None
@@ -3822,7 +3907,7 @@ class GenericKvLdsToVgprLoader:
         traits = ctx.traits
         k_hi_offset = traits.K_SUB_N * traits.K_STRIDE
         k_swz_mask = (ctx.lane_mod_32 & fx.Index(traits.K_SWZ_ROWMASK)) << fx.Index(4)
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         # The swizzle depends on lane_mod_32 only, so shifting the base by whole
         # K_SUB_N rows reaches exactly the addresses the `hi` form used.
         if half_only:
@@ -3880,7 +3965,7 @@ class GenericKvLdsToVgprLoader:
         lo = Vec.load(
             ctx.mfma_pack_type, ctx.lds_kv, [self._k_idx(ks, False)]
         ).ir_value()
-        if const_expr(ctx.traits.ENABLE_WAVE_SPLITK):
+        if const_expr(ctx.traits.HALF_TILE):
             return lo, None
         hi = Vec.load(
             ctx.mfma_pack_type, ctx.lds_kv, [self._k_idx(ks, True)]
@@ -3891,7 +3976,7 @@ class GenericKvLdsToVgprLoader:
         ctx = self.ctx
         traits = ctx.traits
         dc, pks = self._pv_steps[step_idx]
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         if const_expr(traits.KV_VECTORIZED):
             # No-major V: one aligned v8 per (dc,pks) half. Lane l reads
             # V[d=dc*32+l%32, n=pks*16+(l//32)*8+0..7] (lo) / +32 (hi).
@@ -4006,7 +4091,7 @@ class GenericGemmHelper:
         depth = traits.QK_PREFETCH_DEPTH
         # Wave-split-K gives this wave one column half: one accumulator, one MFMA
         # per k-step instead of two.
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         s_lo = ctx.c_zero_v16f32
         s_hi = None if half_only else ctx.c_zero_v16f32
         for ks in range_constexpr(traits.K_STEPS_QK):
@@ -4033,7 +4118,7 @@ class GenericGemmHelper:
     ):
         # O += V^T_lo @ P_lo + V^T_hi @ P_hi with interleaved V prefetch.
         traits = self.ctx.traits
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         steps = kv_lds_to_vgpr._pv_steps
         total = kv_lds_to_vgpr.total_pv
         v_lo_cur, v_hi_cur = kv_lds_to_vgpr.read_v_pack(0, v_base)
@@ -4068,7 +4153,7 @@ class GenericSoftmaxHelper:
         return fx.Float32(v_f32).shuffle_xor(ctx.shuf_32_i32, ctx.width_i32)
 
     def split_scores(self, s_acc_lo, s_acc_hi):
-        if const_expr(self.ctx.traits.ENABLE_WAVE_SPLITK):
+        if const_expr(self.ctx.traits.HALF_TILE):
             return [Vec(s_acc_lo)[r] for r in range_constexpr(16)], None
         return _score_pair_to_lists((s_acc_lo, s_acc_hi))
 
@@ -4076,7 +4161,7 @@ class GenericSoftmaxHelper:
         # Column base of this thread's fragment: under wave-split-K wave w owns
         # tile columns [w*K_SUB_N, (w+1)*K_SUB_N) rather than the lo half.
         ctx = self.ctx
-        if const_expr(ctx.traits.ENABLE_WAVE_SPLITK):
+        if const_expr(ctx.traits.HALF_TILE):
             return fx.Int32(kv_start) + fx.Int32(ctx.wave_kv_half) * fx.Int32(
                 ctx.traits.K_SUB_N
             )
@@ -4142,7 +4227,7 @@ class GenericSoftmaxHelper:
         kv_start_i32 = fx.Int32(kv_start)
         # tile_needs_mask is judged over the whole BLOCK_N tile so both waves take
         # the same branch; the per-element bounds use this wave's column base.
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         half_start_i32 = self._half_kv_start(kv_start)
         if const_expr(traits.CAUSAL):
             # tile_needs_mask lets below-diagonal tiles skip the 32 selects; the
@@ -4275,7 +4360,7 @@ class GenericSoftmaxHelper:
         fm_fast = ctx.fm_fast
 
         # Wave-split-K gives this wave 16 scores (its column half), not 32.
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         if const_expr(os.getenv("FLYDSL_FLASH_ATTN_FUNC_TREE_REDUCE", "0") == "1"):
 
             def _max_pair(a, b):
@@ -4317,7 +4402,7 @@ class GenericSoftmaxHelper:
             m_running, s_raw_lo, s_raw_hi
         )
 
-        half_only = const_expr(ctx.traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(ctx.traits.HALF_TILE)
         p_vals_lo = []
         p_vals_hi = None if half_only else []
         local_sum = ctx.c_zero_f
@@ -4885,15 +4970,18 @@ class DualwaveKernelContext:
         self.c_neg_floor = fx.Float32(-3.0e38)
         self.c_zero_f = fx.Float32(0.0)
         self.c_zero_v16f32 = Vec.filled(16, 0.0, fx.Float32)
-        head_dim_f32 = fx.Float32(fx.Int32(head_dim_runtime))
-        c_log2e_f = fx.Float32(_LOG2E)
-        self.c_sm_scale_log2e = fx.Float32(
-            arith.mulf(
-                as_mlir_value(fmath.rsqrt(head_dim_f32, fastmath=self.fm_fast)),
-                as_mlir_value(c_log2e_f),
-                fastmath=self.fm_fast,
+        if const_expr(getattr(traits, "SM_SCALE", None) is not None):
+            self.c_sm_scale_log2e = fx.Float32(float(traits.SM_SCALE) * _LOG2E)
+        else:
+            head_dim_f32 = fx.Float32(fx.Int32(head_dim_runtime))
+            c_log2e_f = fx.Float32(_LOG2E)
+            self.c_sm_scale_log2e = fx.Float32(
+                arith.mulf(
+                    as_mlir_value(fmath.rsqrt(head_dim_f32, fastmath=self.fm_fast)),
+                    as_mlir_value(c_log2e_f),
+                    fastmath=self.fm_fast,
+                )
             )
-        )
 
     def init_runtime_indices(
         self, seq_len=None, seq_len_kv=None, stride_q_n=None, stride_kv_n=None
@@ -5215,6 +5303,11 @@ class DualwaveKernelContext:
             if const_expr(traits.CAUSAL and traits.CROSS_SEQLEN):
                 return (self.q_start < self.seqlen_q_v) & (
                     self.causal_end_raw_i32 > fx.Int32(0)
+                )
+            if const_expr(traits.CROSS_SEQLEN):
+                # A sequence with no keys: zero_o_block_if_needed stores it.
+                return (self.q_start < self.seqlen_q_v) & (
+                    self.seqlen_kv_i32 > fx.Int32(0)
                 )
             return self.q_start < self.seqlen_q_v
         if const_expr(traits.CAUSAL and traits.CROSS_SEQLEN):
@@ -6038,22 +6131,40 @@ class DualwaveStoreHelper(DualwaveKernelContext):
         ``m_row`` is already ``sm_scale * log2(e)``-scaled (DualwaveSoftmaxHelper
         scales the row max), so ``m_row * ln2 + ln(l_row)`` is the natural-log LSE.
         """
-        ln2 = 1.0 / _LOG2E
-        lse_val = _fadd(
-            _fmul(m_row, fx.Float32(ln2), self.fm_fast),
-            fmath.log(l_row, fastmath=self.fm_fast),
-            self.fm_fast,
-        )
+        if const_expr(self.traits.LSE_PACKED_LOG2):
+            lse_val = _fadd(
+                m_row, fmath.log2(l_row, fastmath=self.fm_fast), self.fm_fast
+            )
+        else:
+            ln2 = 1.0 / _LOG2E
+            lse_val = _fadd(
+                _fmul(m_row, fx.Float32(ln2), self.fm_fast),
+                fmath.log(l_row, fastmath=self.fm_fast),
+                self.fm_fast,
+            )
         # Fully-masked row (l=0): fast-math log is poison, store -inf.
         lse_val = (fx.Float32(l_row) > self.c_zero_f).select(lse_val, self.c_neg_inf)
         self.store_lse(lse_val, q_row)
 
     def store_lse(self, lse_val, q_row):
-        """Single-writer-per-row fp32 LSE store into ``[B, H, seq_len]``."""
-        lse_rsrc, oob = _make_lse_rsrc(
-            self.LSE, self.batch_idx, self.traits.NUM_HEADS_Q, self.seq_len_v
-        )
-        local_idx = self.q_head_idx * self.seq_len_v + q_row
+        """Single-writer-per-row fp32 LSE store into ``[B, H, seq_len]``, or
+        ``[T_q, H]`` (LSE_PACKED_LOG2)."""
+        if const_expr(self.traits.LSE_PACKED_LOG2):
+            nh = self.traits.NUM_HEADS_Q
+            row_bytes = fx.Index(nh * 4)
+            lse_rsrc = buffer_ops.create_buffer_resource(
+                self.LSE,
+                max_size=False,
+                num_records_bytes=as_mlir_value(self.seqlen_q_v * row_bytes),
+                base_byte_offset=as_mlir_value(self.q_tok_base * row_bytes),
+            )
+            oob = self.seqlen_q_v * fx.Index(nh)
+            local_idx = q_row * fx.Index(nh) + self.q_head_idx
+        else:
+            lse_rsrc, oob = _make_lse_rsrc(
+                self.LSE, self.batch_idx, self.traits.NUM_HEADS_Q, self.seq_len_v
+            )
+            local_idx = self.q_head_idx * self.seq_len_v + q_row
         row_idx = (q_row < self.seqlen_q_v).select(local_idx, oob)
         store_idx = fx.Index((self.lane < fx.Index(32)).select(row_idx, oob))
         _ws_store_f32(lse_val, store_idx, lse_rsrc)
