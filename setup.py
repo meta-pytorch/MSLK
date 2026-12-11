@@ -805,9 +805,11 @@ def main(argv: List[str]) -> None:
         ],
         packages=packages,
         # Ship the prebuilt FlyDSL AOT cache (populated at build time) so it
-        # is available at runtime; absent when AOT is not run.
+        # is available at runtime; absent when AOT is not run. FlyDSL keeps
+        # each kernel's entries in its own directory, which package_data
+        # patterns must not match (scikit-build copies every match as a file).
         package_data={
-            "mslk.flydsl": ["aot_artifacts/*"],
+            "mslk.flydsl": ["aot_artifacts/*/*.pkl"],
             "mslk.aiter": ["aiter_version.txt"],
             "mslk.gemm.dispatch": ["tables/*.csv"],
             "mslk.attention.dispatch": ["tables/*.csv"],

@@ -126,6 +126,10 @@ def _dense_generic_tile(
     device: torch.device,
     has_bias: bool = False,
 ):
+    # Short-query tile: single-wave 32-row Q tile for Lq <= 32.
+    # Halves the padding waste of short-query (Lq <= 32) attention.
+    if seq_len <= 32 and dtype_str in ("bf16", "f16"):
+        return 32, 64, "N32"
     if head_dim in (64, 128) and dtype_str in ("bf16", "f16"):
         main_blocks = batch * num_heads * ((seq_len + 127) // 128)
         if main_blocks < _dense_light_cu(device):
@@ -396,6 +400,8 @@ def _build_varlen_light(
     head_dim_qk: Optional[int] = None,
     head_dim_v: Optional[int] = None,
     has_dropout: bool = False,
+    block_m: int = 64,
+    flat_work_group_size: int = 128,
 ):
     """Build a lightweight packed-varlen launcher for short attention."""
     from .flash_attn_generic import build_flash_attn_func_module
@@ -411,8 +417,8 @@ def _build_varlen_light(
         num_kv_heads=num_kv_heads,
         cross_seqlen=cross_seqlen,
         varlen=True,
-        block_m=64,
-        flat_work_group_size=128,
+        block_m=block_m,
+        flat_work_group_size=flat_work_group_size,
         waves_per_eu=waves_per_eu,
         daz=daz,
         return_lse=return_lse,
@@ -2514,6 +2520,8 @@ def flydsl_flash_attn_func(
                     "(head_dim 64/128/256, f16/bf16)"
                 )
             if _prefer_light:
+                _vl_bm = 32 if Sq <= 32 else 64
+                _vl_fwgs = _vl_bm * 2
                 exe = _build_varlen_light(
                     num_heads=H,
                     num_kv_heads=num_kv_heads,
@@ -2535,6 +2543,8 @@ def flydsl_flash_attn_func(
                     head_dim_qk=Dqk,
                     head_dim_v=Dv,
                     has_dropout=dropout_seed is not None,
+                    block_m=_vl_bm,
+                    flat_work_group_size=_vl_fwgs,
                 )
             else:
                 exe = _build_varlen(

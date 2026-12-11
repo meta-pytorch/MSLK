@@ -38,3 +38,7 @@ class LazyHstuImportTest(unittest.TestCase):
             importlib.import_module(module)
 
         self.assertEqual(_imported_backends(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
