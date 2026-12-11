@@ -40,10 +40,10 @@ Two ops share the kernel:
 """
 
 import functools
-import os
 from typing import Optional
 
 import torch
+from mslk.flydsl.autotune import autotune_enabled
 from mslk.flydsl.common import require_flydsl
 from mslk.flydsl.jit import run_compiled
 from mslk.utils.device import is_gfx942, is_gfx950
@@ -110,7 +110,7 @@ def _launch_kernel(
     return output
 
 
-# Tile autotune (opt-in via MSLK_AUTOTUNE_ENABLE): select the best tile once per
+# Tile autotune (opt-in via MSLK_AUTOTUNE_ENABLE=1): select the best tile once per
 # shape bucket, cache it, then always take the low-overhead direct-launch path.
 _TILE_CACHE: dict = {}
 
@@ -242,12 +242,7 @@ def _dispatch_blockwise(
     XQ2d = XQ.reshape(m, k)
     out2d = output.reshape(m, n)
 
-    if os.environ.get("MSLK_AUTOTUNE_ENABLE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
+    if autotune_enabled():
         tile_m, tile_n, tile_k = _select_tile(
             XQ2d, WQ, x_scale, w_scale, out2d, m, n, k, b_preshuffled
         )

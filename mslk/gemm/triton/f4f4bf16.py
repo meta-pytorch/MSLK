@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 
 
 # AMD HIPOptions (NOT triton.Config fields, NOT keys autotune dedupes on —
@@ -81,7 +82,7 @@ def _mxfp4_autotune_configs():
     return configs
 
 
-@triton.autotune(configs=_mxfp4_autotune_configs(), key=["M", "N", "K"])
+@autotune(configs=_mxfp4_autotune_configs(), key=["M", "N", "K"])
 @triton.heuristics({"EVEN_K": lambda args: args["K"] % args["BLOCK_K"] == 0})
 @triton.jit
 def _mxfp4_gemm_kernel(
@@ -367,7 +368,7 @@ def _mxfp4_grouped_autotune_configs():
     return configs
 
 
-@triton.autotune(
+@autotune(
     configs=_mxfp4_grouped_autotune_configs(), key=["MAX_M_PER_GROUP", "N", "K", "G"]
 )
 @triton.jit

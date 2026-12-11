@@ -41,6 +41,7 @@ from typing import Any, Dict, List
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 from triton import Config  # @manual
 
 _TL_CAT_HAS_DIM = "dim" in inspect.signature(tl.cat).parameters
@@ -130,7 +131,7 @@ def _prune_configs(
 # ---------------------------------------------------------------------------
 
 
-@triton.autotune(
+@autotune(
     configs=_get_configs(),
     key=["M", "N", "K2", "group_size"],
     prune_configs_by={"early_config_prune": _prune_configs},

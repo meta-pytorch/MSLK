@@ -9,7 +9,7 @@
 """Opt-in tile autotuning for FlyDSL kernels.
 
 Wraps FlyDSL's autotuner in the policy MSLK uses for every backend: tuning runs
-only when ``MSLK_AUTOTUNE_ENABLE`` is set, and otherwise a fixed default config
+only when ``MSLK_AUTOTUNE_ENABLE=1`` is set, and otherwise a fixed default config
 is used with no benchmarking. This mirrors the CUTLASS and CK paths in
 ``csrc/gemm`` (see ``get_kernel_via_tuning`` vs ``get_kernel_via_heuristics``),
 and it matters for two reasons: benchmarking on a cache miss would make CI pay
@@ -35,15 +35,16 @@ key; nothing here is specific to a kernel or an op.
 
 import functools
 import inspect
-import os
 from typing import Any, Callable, Mapping, Sequence
 
-AUTOTUNE_ENV = "MSLK_AUTOTUNE_ENABLE"
+from mslk.utils import autotune as _env
+from mslk.utils.autotune import AUTOTUNE_ENV  # noqa: F401  (re-exported)
 
 
 def autotune_enabled() -> bool:
-    """True when tuning is opted into for this process."""
-    return bool(os.environ.get(AUTOTUNE_ENV))
+    """True when tuning is opted into for this process
+    (``MSLK_AUTOTUNE_ENABLE=1``); FlyDSL kernels do not tune by default."""
+    return _env.autotune_enabled(default=False)
 
 
 def next_pow2(x: int) -> int:
@@ -151,6 +152,7 @@ def tunable(
         @functools.wraps(launch_fn)
         def call(*args, **kwargs):
             if not autotune_enabled():
+                _env.log_not_autotuned(launch_fn.__qualname__)
                 return launch_fn(*args, **kwargs, **dict(default))
             _tuner()(*args, **kwargs)
             bound = signature.bind_partial(*args, **kwargs)

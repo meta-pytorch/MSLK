@@ -33,6 +33,7 @@ from typing import List
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 from triton import Config  # @manual
 
 _TL_CAT_HAS_DIM = "dim" in inspect.signature(tl.cat).parameters
@@ -98,7 +99,7 @@ def _prune_grouped_configs(configs, named_args, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-@triton.autotune(
+@autotune(
     configs=_get_grouped_configs(),
     key=["G", "M_TOTAL", "N", "K2", "group_size"],
     prune_configs_by={"early_config_prune": _prune_grouped_configs},

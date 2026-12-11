@@ -113,7 +113,7 @@ at::Tensor mx8mx6bf16(
       : at::empty({M, N}, XQ.options().dtype(at::kBFloat16));
 
   auto kernel = [&]() {
-    if (std::getenv("MSLK_AUTOTUNE_ENABLE")) {
+    if (autotune_enabled()) {
       return get_kernel_via_tuning(M, N, K, XQ, WQ, x_scale, w_scale, out);
     }
     return get_kernel_via_heuristics(M, N, K);

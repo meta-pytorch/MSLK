@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 from mslk.utils.device import is_gfx950, rocm_version_at_least
+from mslk.utils.triton.autotune import autotune
 
 from .vararg_kernel import unroll_varargs, VAR_ARGS_ARRAY
 
@@ -725,7 +726,7 @@ def autotune_kernel(kernel: Callable):
     # keep it.
     graph_autotune_broken = is_gfx950() and not rocm_version_at_least(7, 14)
 
-    kernel = triton.autotune(
+    kernel = autotune(
         configs=TRITON_CONFIGS,
         key=AUTOTUNER_KEY,
         use_cuda_graph=not graph_autotune_broken,

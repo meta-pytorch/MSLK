@@ -26,6 +26,7 @@ from typing import Optional
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 from triton import Config  # @manual
 
 
@@ -183,7 +184,7 @@ _AMD_CONFIGS = [
 # ---------------------------------------------------------------------------
 
 
-@triton.autotune(
+@autotune(
     configs=_AMD_CONFIGS if torch.version.hip else _NV_CONFIGS,
     key=["m_key", "n_key", "k_key"],
 )
