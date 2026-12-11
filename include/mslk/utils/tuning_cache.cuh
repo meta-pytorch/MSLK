@@ -24,19 +24,20 @@
 namespace mslk {
 
 /**
- * Whether MSLK_AUTOTUNE_ENABLE turns autotuning on: "1" (or "true", "yes",
- * "on") does, "0" (or "false", "no", "off") or unset does not. Any other value
- * is an error. mslk/utils/autotune.py reads the variable the same way.
+ * Whether to autotune: yes by default (MSLK_AUTOTUNE_ENABLE unset, empty, or
+ * "1", "true", "yes", "on"), no with "0" (or "false", "no", "off"). Any other
+ * value is an error. mslk/utils/autotune.py reads the variable the same way,
+ * for the Triton and FlyDSL kernels.
  */
 inline bool autotune_enabled() {
   const char* env = std::getenv("MSLK_AUTOTUNE_ENABLE");
   if (env == nullptr) {
-    return false;
+    return true;
   }
   std::string value(env);
   const auto first = value.find_first_not_of(" \t\n\r");
   if (first == std::string::npos) {
-    return false;
+    return true;
   }
   value = value.substr(first, value.find_last_not_of(" \t\n\r") - first + 1);
   for (auto& c : value) {

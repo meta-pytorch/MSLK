@@ -39,8 +39,9 @@ def warn_if_not_autotuned() -> None:
 @functools.cache
 def _warn_not_autotuned() -> None:
     logger.warning(
-        "%s is routed by a table tuned with %s set, but it is not set, so MSLK's "
-        "kernel runs its default tile; set %s=1 for the table's choices to hold.",
+        "%s is routed by a table tuned with MSLK's kernel autotuned, but %s=0, "
+        "so MSLK's kernel runs its default tile; unset %s for the table's "
+        "choices to hold.",
         OP,
         AUTOTUNE_ENV,
         AUTOTUNE_ENV,

@@ -49,7 +49,7 @@ from mslk.flydsl.jit import run_compiled
 from mslk.utils.device import is_gfx942, is_gfx950
 
 # Only the scale-block granularity is fixed by the op; tile_m/tile_n/tile_k are
-# chosen per call (fixed default, or autotune when MSLK_AUTOTUNE_ENABLE).
+# chosen per call (autotuned, or a fixed default with MSLK_AUTOTUNE_ENABLE=0).
 _SCALE_BLOCK = 128
 
 # Default tile when autotuning is disabled; divides every 128-aligned N/K and is
@@ -110,7 +110,7 @@ def _launch_kernel(
     return output
 
 
-# Tile autotune (opt-in via MSLK_AUTOTUNE_ENABLE=1): select the best tile once per
+# Tile autotune (off with MSLK_AUTOTUNE_ENABLE=0): select the best tile once per
 # shape bucket, cache it, then always take the low-overhead direct-launch path.
 _TILE_CACHE: dict = {}
 

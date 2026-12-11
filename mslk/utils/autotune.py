@@ -8,11 +8,12 @@
 
 """The ``MSLK_AUTOTUNE_ENABLE`` switch, shared by every MSLK backend.
 
-``MSLK_AUTOTUNE_ENABLE=1`` turns autotuning on and ``MSLK_AUTOTUNE_ENABLE=0``
-turns it off. Unset (or empty), each backend keeps its own default: Triton
-kernels autotune, while FlyDSL and the CUTLASS/CK GEMMs in ``csrc`` use a fixed
-config. ``true``/``yes``/``on`` and ``false``/``no``/``off`` are accepted as
-well; any other value is an error rather than being guessed at.
+Every backend autotunes by default (``MSLK_AUTOTUNE_ENABLE`` unset, empty or
+``1``). ``MSLK_AUTOTUNE_ENABLE=0`` turns it off: Triton kernels then run the
+first config their pruning keeps, FlyDSL kernels their default config, and the
+CUTLASS/CK GEMMs in ``csrc`` the kernel their heuristic picks.
+``true``/``yes``/``on`` and ``false``/``no``/``off`` are accepted as well; any
+other value is an error rather than being guessed at.
 
 The C++ GEMMs read the variable the same way (``mslk::autotune_enabled`` in
 ``include/mslk/utils/tuning_cache.cuh``).
@@ -21,7 +22,6 @@ The C++ GEMMs read the variable the same way (``mslk::autotune_enabled`` in
 import functools
 import logging
 import os
-from typing import Optional
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -31,13 +31,10 @@ _ON = frozenset({"1", "true", "yes", "on"})
 _OFF = frozenset({"0", "false", "no", "off"})
 
 
-def autotune_setting() -> Optional[bool]:
-    """True or False when ``MSLK_AUTOTUNE_ENABLE`` turns autotuning on or off,
-    None when it is unset or empty."""
+def autotune_enabled() -> bool:
+    """Whether to autotune: yes unless ``MSLK_AUTOTUNE_ENABLE`` turns it off."""
     value = os.environ.get(AUTOTUNE_ENV, "").strip().lower()
-    if not value:
-        return None
-    if value in _ON:
+    if not value or value in _ON:
         return True
     if value in _OFF:
         return False
@@ -47,18 +44,11 @@ def autotune_setting() -> Optional[bool]:
     )
 
 
-def autotune_enabled(default: bool) -> bool:
-    """Whether to autotune, for a backend that autotunes by ``default`` when
-    ``MSLK_AUTOTUNE_ENABLE`` is unset."""
-    setting = autotune_setting()
-    return default if setting is None else setting
-
-
 @functools.cache
 def log_not_autotuned(kernel: str) -> None:
     """Note once per kernel, at debug level, that it runs a fixed config."""
     logger.debug(
-        "%s runs a fixed config without autotuning; set %s=1 for best performance.",
+        "%s runs a fixed config without autotuning; unset %s for best performance.",
         kernel,
         AUTOTUNE_ENV,
     )

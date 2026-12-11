@@ -6,16 +6,17 @@
 
 # pyre-unsafe
 
-"""Opt-in tile autotuning for FlyDSL kernels.
+"""Tile autotuning for FlyDSL kernels.
 
 Wraps FlyDSL's autotuner in the policy MSLK uses for every backend: tuning runs
-only when ``MSLK_AUTOTUNE_ENABLE=1`` is set, and otherwise a fixed default config
-is used with no benchmarking. This mirrors the CUTLASS and CK paths in
-``csrc/gemm`` (see ``get_kernel_via_tuning`` vs ``get_kernel_via_heuristics``),
-and it matters for two reasons: benchmarking on a cache miss would make CI pay
-for a sweep, and it cannot happen inside a CUDA graph capture. With the env set,
-a tuned config is benchmarked once per key and persisted to disk by FlyDSL, so
-callers should warm the shapes they intend to capture before capturing them.
+by default, and ``MSLK_AUTOTUNE_ENABLE=0`` switches it off so that a fixed
+default config is used with no benchmarking. This mirrors the CUTLASS and CK
+paths in ``csrc/gemm`` (see ``get_kernel_via_tuning`` vs
+``get_kernel_via_heuristics``). A tuned config is benchmarked once per key and
+persisted to disk by FlyDSL. Benchmarking cannot happen inside a CUDA graph
+capture, so callers should warm the shapes they intend to capture before
+capturing them, or set ``MSLK_AUTOTUNE_ENABLE=0``; CI sets it to skip the
+sweeps.
 
 Kernel modules supply their own launch function, candidate configs, and cache
 key; nothing here is specific to a kernel or an op.
@@ -37,14 +38,11 @@ import functools
 import inspect
 from typing import Any, Callable, Mapping, Sequence
 
-from mslk.utils import autotune as _env
-from mslk.utils.autotune import AUTOTUNE_ENV  # noqa: F401  (re-exported)
-
-
-def autotune_enabled() -> bool:
-    """True when tuning is opted into for this process
-    (``MSLK_AUTOTUNE_ENABLE=1``); FlyDSL kernels do not tune by default."""
-    return _env.autotune_enabled(default=False)
+from mslk.utils.autotune import (  # noqa: F401  (AUTOTUNE_ENV is re-exported)
+    autotune_enabled,
+    AUTOTUNE_ENV,
+    log_not_autotuned,
+)
 
 
 def next_pow2(x: int) -> int:
@@ -152,7 +150,7 @@ def tunable(
         @functools.wraps(launch_fn)
         def call(*args, **kwargs):
             if not autotune_enabled():
-                _env.log_not_autotuned(launch_fn.__qualname__)
+                log_not_autotuned(launch_fn.__qualname__)
                 return launch_fn(*args, **kwargs, **dict(default))
             _tuner()(*args, **kwargs)
             bound = signature.bind_partial(*args, **kwargs)

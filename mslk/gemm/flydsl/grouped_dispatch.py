@@ -14,8 +14,8 @@ module holds the host-side work common to all of them -- operand marshalling,
 grid extent, and tile selection -- so each op module only supplies its own
 contract checks.
 
-Tile selection is delegated to mslk.flydsl.autotune, which tunes only when
-MSLK_AUTOTUNE_ENABLE is set and otherwise uses a fixed default.
+Tile selection is delegated to mslk.flydsl.autotune, which tunes unless
+MSLK_AUTOTUNE_ENABLE=0 and otherwise uses a fixed default.
 """
 
 import functools

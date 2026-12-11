@@ -66,7 +66,7 @@ class AutotuneTest(unittest.TestCase):
             _pruned("0")
             _pruned("0")
         self.assertEqual(len(logs.output), 1)
-        self.assertIn(f"{AUTOTUNE_ENV}=1", logs.output[0])
+        self.assertIn(AUTOTUNE_ENV, logs.output[0])
 
 
 if __name__ == "__main__":

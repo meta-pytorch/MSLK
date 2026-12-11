@@ -36,10 +36,10 @@ Each op has its own routing under its own name, which
 aiter only serves calls MSLK's kernel accepts; others go to MSLK's kernel,
 which raises its usual error.
 
-The tables are tuned with MSLK's kernel autotuned (``MSLK_AUTOTUNE_ENABLE``):
-without it MSLK's kernel runs a fixed default tile, slower on many shapes than
-the table assumes. :func:`route` logs a warning, once, when the tables are in
-use without it.
+The tables are tuned with MSLK's kernel autotuned (the default): with
+``MSLK_AUTOTUNE_ENABLE=0`` MSLK's kernel runs a fixed default tile, slower on
+many shapes than the table assumes. :func:`route` logs a warning, once, when
+the tables are in use with autotuning off.
 """
 
 import functools
@@ -246,9 +246,9 @@ ROUTINGS: Dict[str, OpRouting] = {
 def _warn_untuned(env: str) -> None:
     logger.warning(
         "MSLK's FP8 rowwise GEMM ops choose between MSLK's kernel and aiter per "
-        "shape, from tables tuned with MSLK's kernel autotuned, but %s is not "
-        "set: MSLK's kernel runs its default tile, which on many shapes is slower "
-        "than the tables assume. Set %s=1 for the performance they were tuned for.",
+        "shape, from tables tuned with MSLK's kernel autotuned, but %s=0: "
+        "MSLK's kernel runs its default tile, which on many shapes is slower "
+        "than the tables assume. Unset %s for the performance they were tuned for.",
         env,
         env,
     )
