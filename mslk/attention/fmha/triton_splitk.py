@@ -42,6 +42,7 @@ from .common import (
     Context,
     Inputs,
     InputsFp8,
+    ScaledTensor,
 )
 from .utils.op_common import register_operator
 
@@ -242,6 +243,9 @@ class FwOp(AttentionFwOpBase):
         reasons = super(FwOp, cls).not_supported_reasons(d)
         if (sys.version_info.major, sys.version_info.minor) < (3, 9):
             reasons.append("triton_splitk requires python 3.9 or above!")
+        # fp8 scales come in via InputsFp8; a ScaledTensor's would be dropped.
+        if any(isinstance(t, ScaledTensor) for t in (d.query, d.key, d.value)):
+            reasons.append("ScaledTensor descales are not applied")
         check_lastdim_alignment_stride1(reasons, "query", d.query, 8)
         if d.key.dtype != torch.int32:
             check_lastdim_alignment_stride1(reasons, "key", d.key, 8)

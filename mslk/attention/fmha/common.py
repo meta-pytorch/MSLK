@@ -247,6 +247,14 @@ class Inputs:
             output_shape = tuple(self.query.shape)[:-1] + (self.value.shape[-1],)
         # Convert from legacy format
         if self.query.ndim == 3:
+            # unsqueeze returns a plain tensor, so ops would get no descale.
+            if any(
+                isinstance(x, ScaledTensor) for x in (self.query, self.key, self.value)
+            ):
+                raise ValueError(
+                    "ScaledTensor query/key/value must be BMHK or BMGHK, not BMK: "
+                    "converting BMK would drop the scale"
+                )
             self.query = self.query.unsqueeze(2)
             self.key = self.key.unsqueeze(2)
             self.value = self.value.unsqueeze(2)
