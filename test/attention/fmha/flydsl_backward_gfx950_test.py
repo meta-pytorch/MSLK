@@ -115,6 +115,56 @@ def test_backward_flydsl_broadcast_grad() -> None:
     _run_backward_case(64, _plain_inputs, lambda output: output.sum())
 
 
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k,bias",
+    [
+        (96, 300, None),
+        (300, 96, None),
+        (64, 500, fmha.attn_bias.LowerTriangularMask()),
+        (128, 200, fmha.attn_bias.LowerTriangularFromBottomRightMask()),
+    ],
+)
+def test_backward_flydsl_writes_every_key_gradient(
+    monkeypatch: pytest.MonkeyPatch,
+    seqlen_q: int,
+    seqlen_k: int,
+    bias: fmha.attn_bias.AttentionBias | None,
+) -> None:
+    _require_gfx950_flydsl()
+    device = torch._C._get_accelerator().type
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+    q = torch.randn(2, seqlen_q, 4, 64, device=device, dtype=dtype)
+    k = torch.randn(2, seqlen_k, 4, 64, device=device, dtype=dtype)
+    v = torch.randn(2, seqlen_k, 4, 64, device=device, dtype=dtype)
+    op = (fmha.flydsl.FwOp, fmha.flydsl.BwOp)
+    out, lse = fmha.memory_efficient_attention_forward_requires_grad(
+        q, k, v, bias, op=op[0]
+    )
+    grad = torch.randn_like(out)
+
+    empty = torch.empty
+
+    def poisoned_empty(*args, **kwargs):
+        t = empty(*args, **kwargs)
+        if t.dtype == dtype:
+            t.fill_(float("nan"))
+        return t
+
+    monkeypatch.setattr(torch, "empty", poisoned_empty)
+    dq, dk, dv = fmha.memory_efficient_attention_backward(
+        grad, out, lse, q, k, v, bias, op=op[1]
+    )
+    monkeypatch.undo()
+
+    leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+    reference = ref_attention_for_test(*leaves, bias)
+    reference.backward(grad)
+    for name, got, leaf in zip(("query", "key", "value"), (dq, dk, dv), leaves):
+        assert not got.isnan().any(), f"flydslB:{name} has unwritten elements"
+        _assert_grad_close(got, leaf.grad, f"flydslB:{name}")
+
+
 def test_backward_flydsl_key_value_row_pitch_differs() -> None:
     def make_inputs(device: str, dtype: torch.dtype, head_dim: int) -> BackwardInputs:
         batch, sequence, heads = 2, 96, 4
@@ -291,7 +341,17 @@ def test_backward_flydsl_bottom_right_local_attention(
 
 
 @pytest.mark.parametrize(
-    "dims,causal", [((192, 128), True), ((64, 128), False), ((80, 48), True)]
+    "dims,causal",
+    [
+        ((192, 128), True),
+        ((64, 128), False),
+        ((80, 48), True),
+        # Dqk < Dv: the Q/K-side GEMMs run at Dqk rounded up to 32 (64 past
+        # 64), the V side at Dv.
+        ((64, 256), True),
+        ((72, 256), False),
+        ((128, 256), True),
+    ],
 )
 def test_backward_flydsl_value_head_dim_differs(
     dims: tuple[int, int], causal: bool
