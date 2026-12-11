@@ -18,8 +18,12 @@ The C++ GEMMs read the variable the same way (``mslk::autotune_enabled`` in
 ``include/mslk/utils/tuning_cache.cuh``).
 """
 
+import functools
+import logging
 import os
 from typing import Optional
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 AUTOTUNE_ENV = "MSLK_AUTOTUNE_ENABLE"
 
@@ -48,3 +52,13 @@ def autotune_enabled(default: bool) -> bool:
     ``MSLK_AUTOTUNE_ENABLE`` is unset."""
     setting = autotune_setting()
     return default if setting is None else setting
+
+
+@functools.cache
+def log_not_autotuned(kernel: str) -> None:
+    """Note once per kernel, at debug level, that it runs a fixed config."""
+    logger.debug(
+        "%s runs a fixed config without autotuning; set %s=1 for best performance.",
+        kernel,
+        AUTOTUNE_ENV,
+    )

@@ -152,6 +152,7 @@ def tunable(
         @functools.wraps(launch_fn)
         def call(*args, **kwargs):
             if not autotune_enabled():
+                _env.log_not_autotuned(launch_fn.__qualname__)
                 return launch_fn(*args, **kwargs, **dict(default))
             _tuner()(*args, **kwargs)
             bound = signature.bind_partial(*args, **kwargs)

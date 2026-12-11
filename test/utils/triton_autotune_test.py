@@ -11,7 +11,7 @@ from unittest import mock
 
 import triton
 import triton.language as tl
-from mslk.utils.autotune import AUTOTUNE_ENV
+from mslk.utils.autotune import AUTOTUNE_ENV, log_not_autotuned
 from mslk.utils.triton import autotune as at
 
 
@@ -59,6 +59,14 @@ class AutotuneTest(unittest.TestCase):
             self.assertEqual(tuner.early_config_prune(tuner.configs, {}), CONFIGS[:1])
         with mock.patch.dict(os.environ, {AUTOTUNE_ENV: "1"}):
             self.assertEqual(tuner.early_config_prune(tuner.configs, {}), CONFIGS)
+
+    def test_disabled_says_how_to_enable_once(self) -> None:
+        log_not_autotuned.cache_clear()
+        with self.assertLogs("mslk.utils.autotune", level="DEBUG") as logs:
+            _pruned("0")
+            _pruned("0")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"{AUTOTUNE_ENV}=1", logs.output[0])
 
 
 if __name__ == "__main__":

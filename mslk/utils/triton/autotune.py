@@ -20,7 +20,7 @@ key, so it can be changed after the kernels are imported.
 from typing import Any, Callable, Dict, List, Optional
 
 import triton
-from mslk.utils.autotune import autotune_enabled
+from mslk.utils.autotune import autotune_enabled, log_not_autotuned
 
 
 def autotune(
@@ -34,11 +34,27 @@ def autotune(
     prune = dict(prune_configs_by or {})
     early = prune.get("early_config_prune")
 
-    def prune_configs(
-        configs: List[triton.Config], named_args: Dict[str, Any], **call: Any
-    ) -> List[triton.Config]:
-        kept = early(configs, named_args, **call) if early else configs
-        return list(kept) if autotune_enabled(default=True) else list(kept)[:1]
+    def decorate(fn: Any) -> Any:
+        # triton.heuristics and other wrappers keep the kernel in ``fn``.
+        inner = fn
+        while not hasattr(inner, "__name__") and hasattr(inner, "fn"):
+            inner = inner.fn
+        name = getattr(inner, "__name__", repr(fn))
 
-    prune["early_config_prune"] = prune_configs
-    return triton.autotune(configs=configs, key=key, prune_configs_by=prune, **kwargs)
+        def prune_configs(
+            configs: List[triton.Config], named_args: Dict[str, Any], **call: Any
+        ) -> List[triton.Config]:
+            kept = list(early(configs, named_args, **call) if early else configs)
+            if autotune_enabled(default=True):
+                return kept
+            log_not_autotuned(name)
+            return kept[:1]
+
+        return triton.autotune(
+            configs=configs,
+            key=key,
+            prune_configs_by={**prune, "early_config_prune": prune_configs},
+            **kwargs,
+        )(fn)
+
+    return decorate
