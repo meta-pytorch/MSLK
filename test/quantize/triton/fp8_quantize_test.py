@@ -26,6 +26,15 @@ if torch.cuda.is_available():
     )
 
 
+def _quantize_fp8_tensor_backend(a: torch.Tensor) -> str:
+    """The backend that serves ``quantize_fp8_tensor(a)``."""
+    if torch.version.hip is None:
+        return "mslk"
+    from mslk.quantize.dispatch.quantize_fp8_tensor import ROUTING
+
+    return ROUTING.backend_for(a)
+
+
 @unittest.skipIf(
     not torch.cuda.is_available()
     or torch.cuda.get_device_properties(torch.cuda.current_device()).major < 9,
@@ -294,14 +303,25 @@ class TestFp8Quantize(unittest.TestCase):
         a[:, 128:] *= 100
         for view in [a[:, :128], a[::2], a[1::2, 64:192], a.t()[:100]]:
             a_fp8, a_scale = quantize_fp8_tensor(view)
-            ref_fp8, ref_scale = quantize_fp8_tensor(view.contiguous())
+            ref = view.contiguous()
+            ref_fp8, ref_scale = quantize_fp8_tensor(ref)
             self.assertEqual(a_fp8.shape, view.shape)
             amax = view.abs().max().to(torch.float)
             torch.testing.assert_close(a_scale, amax / torch.finfo(a_fp8.dtype).max)
-            torch.testing.assert_close(a_scale, ref_scale, atol=0, rtol=0)
-            torch.testing.assert_close(
-                a_fp8.to(torch.float), ref_fp8.to(torch.float), atol=0, rtol=0
-            )
+            if _quantize_fp8_tensor_backend(ref) == "mslk":
+                torch.testing.assert_close(a_scale, ref_scale, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    a_fp8.to(torch.float), ref_fp8.to(torch.float), atol=0, rtol=0
+                )
+            else:
+                # The view goes to MSLK's kernel but the contiguous copy can go
+                # to AITER's, whose scale can differ in the last bit, which
+                # moves some values to the neighbouring FP8 number.
+                torch.testing.assert_close(a_scale, ref_scale, atol=0, rtol=1e-6)
+                fp8_steps = (
+                    a_fp8.view(torch.uint8).int() - ref_fp8.view(torch.uint8).int()
+                )
+                self.assertLessEqual(fp8_steps.abs().max().item(), 1)
 
     def test_quantize_fp8_group(self) -> None:
         def _test_quantize_fp8_group(
