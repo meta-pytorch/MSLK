@@ -635,6 +635,25 @@ def test_unsupported_stride_alignment(op: Type[fmha.AttentionFwOpBase]):
         fmha.memory_efficient_attention(q, q, q, op=(op, None))
 
 
+@cuda_only
+@pytest.mark.parametrize("misaligned_arg", ["query", "key", "value"])
+def test_unsupported_outer_stride_alignment(misaligned_arg: str):
+    # stride=(2176, 68, 1088, 1): stride(-2) % 8 == 0, but stride(1) % 8 != 0
+    unaligned = torch.empty([2, 2, 16, 68], device="cuda", dtype=torch.float16)[
+        ..., :64
+    ].transpose(1, 2)
+    aligned = torch.empty([2, 16, 2, 64], device="cuda", dtype=torch.float16)
+    tensors = {"query": aligned, "key": aligned, "value": aligned}
+    tensors[misaligned_arg] = unaligned
+    inp = fmha.Inputs(**tensors)
+
+    for op in (fmha.flash.FwOp, fmha.flash.BwOp):
+        reasons = op.not_supported_reasons(inp)
+        assert any(f"{misaligned_arg}.stride(1) % 8 != 0" in r for r in reasons), (
+            reasons
+        )
+
+
 @sm75_or_better_only
 @cuda_only
 def test_unsupported_dropout_combine_flash_cutlass() -> None:

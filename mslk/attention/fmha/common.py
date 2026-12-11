@@ -683,10 +683,13 @@ def check_lastdim_alignment_stride1(
 ) -> None:
     if x.shape[-1] % alignment != 0:
         reasons.append(f"{name}.shape[-1] % {alignment} != 0")
-    elif x.stride(-2) % alignment != 0:
-        reasons.append(
-            f"{name}.stride(-2) % {alignment} != 0 ({name}.stride() = {x.stride()})"
-        )
+    else:
+        for d in range(x.ndim - 1):
+            if x.shape[d] > 1 and x.stride(d) % alignment != 0:
+                reasons.append(
+                    f"{name}.stride({d}) % {alignment} != 0 ({name}.stride() = {x.stride()})"
+                )
+                break
     # We can have stride=0 sometimes if dimension=1
     if x.stride(-1) > 1:
         reasons.append(
