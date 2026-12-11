@@ -6445,7 +6445,7 @@ at::Tensor f4f4bf16(
       : at::empty({M, N}, XQ.options().dtype(at::kBFloat16));
 
   auto kernel = [&]() {
-    if (std::getenv("MSLK_AUTOTUNE_ENABLE")) {
+    if (autotune_enabled()) {
       return get_kernel_via_tuning(
           M,
           N,

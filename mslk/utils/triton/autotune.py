@@ -6,27 +6,21 @@
 
 # pyre-strict
 
-"""``triton.autotune`` with an opt-in single-config mode for CI.
+"""``triton.autotune`` that can be switched off with ``MSLK_AUTOTUNE_ENABLE=0``.
 
-MSLK's Triton kernels autotune by default. With ``MSLK_TRITON_SINGLE_CONFIG=1``
-set before they are imported, each autotuned kernel keeps the configs its own
-pruning keeps for a call and then only the first of them: one compile per
-tuning key and no benchmarking. Tests still run every kernel, on one valid
+MSLK's Triton kernels autotune by default (``MSLK_AUTOTUNE_ENABLE`` unset or
+``1``). With ``MSLK_AUTOTUNE_ENABLE=0``, each autotuned kernel keeps the configs
+its own pruning keeps for a call and then only the first of them: one compile
+per tuning key and no benchmarking. Tests still run every kernel, on one valid
 config instead of the fastest; use it where compile time matters more than the
-chosen config (PR CI), and keep full tuning elsewhere.
+chosen config (PR CI). The variable is read when a kernel first sees a tuning
+key, so it can be changed after the kernels are imported.
 """
 
-import os
 from typing import Any, Callable, Dict, List, Optional
 
 import triton
-
-SINGLE_CONFIG_ENV = "MSLK_TRITON_SINGLE_CONFIG"
-
-
-def single_config_mode() -> bool:
-    """True when every autotuned kernel uses one config, without tuning."""
-    return os.environ.get(SINGLE_CONFIG_ENV, "0") == "1"
+from mslk.utils.autotune import autotune_enabled
 
 
 def autotune(
@@ -35,20 +29,16 @@ def autotune(
     prune_configs_by: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ) -> Callable[..., Any]:
-    """``triton.autotune``; in single-config mode the configs that the
+    """``triton.autotune``; with autotuning switched off, the configs that the
     kernel's ``early_config_prune`` (if any) keeps are cut to the first."""
-    if single_config_mode():
-        prune = dict(prune_configs_by or {})
-        early = prune.get("early_config_prune")
+    prune = dict(prune_configs_by or {})
+    early = prune.get("early_config_prune")
 
-        def first_config(
-            configs: List[triton.Config], named_args: Dict[str, Any], **call: Any
-        ) -> List[triton.Config]:
-            kept = early(configs, named_args, **call) if early else configs
-            return list(kept)[:1]
+    def prune_configs(
+        configs: List[triton.Config], named_args: Dict[str, Any], **call: Any
+    ) -> List[triton.Config]:
+        kept = early(configs, named_args, **call) if early else configs
+        return list(kept) if autotune_enabled(default=True) else list(kept)[:1]
 
-        prune["early_config_prune"] = first_config
-        prune_configs_by = prune
-    return triton.autotune(
-        configs=configs, key=key, prune_configs_by=prune_configs_by, **kwargs
-    )
+    prune["early_config_prune"] = prune_configs
+    return triton.autotune(configs=configs, key=key, prune_configs_by=prune, **kwargs)

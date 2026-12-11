@@ -292,7 +292,7 @@ at::Tensor dispatch_fp4_grouped_kernel(
       "Exactly one of M_sizes or offsets must be present.");
   // Select kernel to run via heuristics.
   auto kernel = [&]() {
-    if (std::getenv("MSLK_AUTOTUNE_ENABLE")) {
+    if (autotune_enabled()) {
       return get_kernel_via_tuning(
           M,
           N,
