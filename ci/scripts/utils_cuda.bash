@@ -74,12 +74,20 @@ __set_nvcc_prepend_flags () {
   # shellcheck disable=SC2155,SC2086
   local conda_prefix=$(conda run ${env_prefix} printenv CONDA_PREFIX)
 
-  # If clang is available, but CUDA was installed through conda-forge, the
-  # cc/c++ symlinks will be reset to gcc/g++, so fix this first
-  # shellcheck disable=SC2155,SC2086
-  if conda run ${env_prefix} clang --version; then
+  # CXX records the compiler selected during Conda environment setup.
+  local cxx_path
+  # shellcheck disable=SC2086
+  cxx_path=$(conda run ${env_prefix} printenv CXX) || cxx_path=
+  if [ -z "${cxx_path}" ]; then
+    # shellcheck disable=SC2086
+    cxx_path=$(conda run ${env_prefix} which c++) || return 1
+  fi
+  local cxx_version
+  # shellcheck disable=SC2086
+  cxx_version=$(conda run ${env_prefix} "${cxx_path}" --version) || return 1
+  if [[ "${cxx_version}" == *clang* ]]; then
     echo "[INSTALL] Resetting compiler symlinks to clang ..."
-    set_clang_symlinks "${env_name}"
+    set_clang_symlinks "${env_name}" || return 1
   fi
 
   # The NVCC activation scripts append `-ccbin=${CXX}`` to NVCC_PREPEND_FLAGS,
@@ -114,9 +122,6 @@ __set_nvcc_prepend_flags () {
     #   https://github.com/ROCm/HIP/issues/931
     #
     echo "[BUILD] Setting Clang as the NVCC host compiler: ${cxx_path}"
-
-    # shellcheck disable=SC2155,SC2086
-    local cxx_path=$(conda run ${env_prefix} which c++)
 
     nvcc_prepend_flags+=(
       -Xcompiler -stdlib=libstdc++
@@ -203,7 +208,7 @@ install_cuda () {
   __set_cuda_symlinks_envvars
 
   # Set the NVCC prepend flags depending on gcc or clang
-  __set_nvcc_prepend_flags
+  __set_nvcc_prepend_flags || return 1
 
   # Print debug info
   __print_cuda_info
