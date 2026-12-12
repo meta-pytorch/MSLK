@@ -28,11 +28,13 @@ on:
       - 'ci/flydsl_version.txt'
       - 'mslk/aiter/**'
       # CMake ROCm/HIP configuration
+      - 'MslkDefault.cmake'
       - 'cmake/Hip.cmake'
       - 'cmake/RocmSetup.cmake'
       # External dependencies
       - 'external/hipify_torch.submodule.txt'
       - 'external/composable_kernel.submodule.txt'
+      - 'external/composable_kernel'
       # Python device-capability utilities
       - 'mslk/utils/device.py'
       - 'mslk/testing/device.py'

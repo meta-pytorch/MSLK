@@ -27,8 +27,10 @@ template <
     ck_tile::index_t MaxK,
     ck_tile::index_t MTile>
 struct batched_infer_mask_bias_dropout_dispatch {
+  // The 32-wide tile has four-element K loads; whole-K prefetch
+  // requires eight-element loads. Use the regular QRKSVS pipeline there.
   static constexpr bool kUseWholeKPrefetchPipeline =
-      (MaxK <= 128 && !kHasDropout);
+      (MaxK >= 64 && MaxK <= 128 && !kHasDropout);
 
   using FmhaShape = typename FmhaFwdShape<MaxK, MTile>::Type;
 
@@ -207,6 +209,9 @@ struct batched_infer_mask_bias_dropout_dispatch {
           param.attn_bias_strides[2],
           0, // stride_randval
           param.out_strides[1],
+          0, // stride_q_descale
+          0, // stride_k_descale
+          0, // stride_v_descale
           param.q_strides[2], // q, k, v, bias, randval, lse, out tensor
                               // head-dim stride
           param.k_strides[2],
@@ -215,6 +220,9 @@ struct batched_infer_mask_bias_dropout_dispatch {
           0, // nhead_stride_randval
           0, // nhead_stride_lse
           param.out_strides[2],
+          0, // nhead_stride_q_descale
+          0, // nhead_stride_k_descale
+          0, // nhead_stride_v_descale
           param.q_strides[0], // q, k, v, bias, randval, lse, out tensor
                               // batch-dim stride
           param.k_strides[0],
@@ -223,6 +231,9 @@ struct batched_infer_mask_bias_dropout_dispatch {
           0, // batch_stride_randval
           0, // batch_stride_lse
           param.out_strides[0],
+          0, // batch_stride_q_descale
+          0, // batch_stride_k_descale
+          0, // batch_stride_v_descale
           (param.window_size > 0) ? param.window_size - 1
                                   : -1, // window_left_size
           (param.custom_mask_type == 0) ? -1 : 0, // window_right_size
@@ -230,7 +241,9 @@ struct batched_infer_mask_bias_dropout_dispatch {
           param.custom_mask_type,
           param.dropout_prob, // dropout ratio
           false, // is_store_randval
-          std::make_pair(param.philox_seed, param.philox_offset));
+          std::make_pair(param.philox_seed, param.philox_offset),
+          0, // block_scale_size_q
+          0); // block_scale_size_kv
     }();
 
     dim3 kGridSize =

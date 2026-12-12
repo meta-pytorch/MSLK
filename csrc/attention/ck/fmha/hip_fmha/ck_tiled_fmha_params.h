@@ -167,9 +167,6 @@ struct BatchedBackwardParams {
   std::array<int, 4> grad_k_strides;
   std::array<int, 4> grad_v_strides;
 
-  // assume grad_q has same strides as q, but grad_q_f32 can be different
-  std::array<int, 4> grad_q_f32_strides;
-
   // BHM mode strides, completely contiguous
   std::array<int, 3> lsed_strides;
 
@@ -187,8 +184,6 @@ struct BatchedBackwardParams {
   void* grad_k_ptr;
   void* grad_v_ptr;
   void* grad_bias_ptr;
-
-  void* grad_q_f32_ptr;
 
   float dropout_prob;
   int64_t philox_seed;
@@ -233,9 +228,6 @@ struct GroupedBackwardParams {
   std::array<int, 3> grad_k_strides;
   std::array<int, 3> grad_v_strides;
 
-  // assume grad_q has same strides as q, but grad_q_f32 can be different
-  std::array<int, 3> grad_q_f32_strides;
-
   // HM mode strides, completely contiguous, unpadded layout where M is
   // concatten total seqlen_q for all batches
   std::array<int, 2> lsed_strides;
@@ -254,8 +246,6 @@ struct GroupedBackwardParams {
   void* grad_k_ptr;
   void* grad_v_ptr;
   void* grad_bias_ptr;
-
-  void* grad_q_f32_ptr;
 
   float dropout_prob;
   int64_t philox_seed;

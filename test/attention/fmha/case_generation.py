@@ -26,6 +26,11 @@ def sample_random_supported_fw(
 ) -> Type[fmha.common.AttentionFwOpBase]:
     r = random.Random(seed)
     fw_ops = list(fw_ops)
+    if op_bw == fmha.ck_tile.BwOp:
+        fw_ops = [fmha.ck_tile.FwOp]
+    else:
+        # CK Tile forward binds its context to CK Tile backward.
+        fw_ops = [op for op in fw_ops if op != fmha.ck_tile.FwOp]
     if op_bw == fmha.cutlass_blackwell.BwOp:
         fw_ops = [fmha.cutlass_blackwell.FwOp, fmha.flash.FwOp]
     if (
@@ -75,6 +80,8 @@ def generate_test_shapes_B_Mq_Mkv_H_K_Kv(
         # Some number of heads
         for H in [3, 5, 12]:
             shapes.append((max(1, B // H), Mq, Mkv, H, K, K))
+    if op in (fmha.ck_tile.FwOp, fmha.ck_tile.BwOp):
+        shapes.extend((2, 73, 109, 2, k, k) for k in (8, 64, 96, 192, 256))
     # Filter-out not supported shapes
     shapes = [
         shape

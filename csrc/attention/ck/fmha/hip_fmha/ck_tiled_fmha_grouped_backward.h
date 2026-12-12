@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include <ATen/ATen.h>
+
 #include <ck_tile/core/numeric/integer.hpp>
 #include <ck_tile/host/kernel_launch.hpp>
 #include <ck_tile/host/stream_config.hpp>
@@ -59,6 +61,17 @@ struct grouped_backward_mask_bias_dropout_dispatch {
       typename FmhaBwdTypeConfig<ScalarType>::QGradDataType>::value;
 
   static void Run(GroupedBackwardParams& param, hipStream_t stream) {
+    using Workspace = ck_tile::FmhaBwdWorkspaceManager<float, true, false>;
+    const auto workspace_bytes =
+        Workspace::template GetDqAccDataOffset<false>(param.num_batches) +
+        sizeof(float) * static_cast<int64_t>(param.M) * param.Hq * param.K;
+    auto workspace = at::empty(
+        {static_cast<int64_t>(workspace_bytes)},
+        at::TensorOptions().dtype(at::kByte).device(at::kCUDA));
+    // Non-deterministic kernels only use dq_acc; split metadata is unused.
+    TORCH_CHECK(
+        hipMemsetAsync(workspace.data_ptr(), 0, workspace_bytes, stream) == hipSuccess,
+        "Failed to initialize CK backward workspace");
     {
       constexpr ck_tile::index_t kBlockSize = 64;
       bool pad_headdim_v = !(param.Kv % MaxK == 0);
@@ -76,6 +89,7 @@ struct grouped_backward_mask_bias_dropout_dispatch {
                 typename FmhaBwdTypeConfig<ScalarType>::ODataType,
                 typename FmhaBwdTypeConfig<ScalarType>::OGradDataType,
                 typename FmhaBwdTypeConfig<ScalarType>::DDataType,
+                typename FmhaBwdTypeConfig<ScalarType>::LSEDataType,
                 kBlockSize,
                 MaxK, // kVHeaddim
                 true, // kIsGroupMode
@@ -144,7 +158,8 @@ struct grouped_backward_mask_bias_dropout_dispatch {
                 FmhaBwdKGradEpilogue_,
                 FmhaBwdVGradEpilogue_>;
 
-            RunWithBwdDQDKDVKernel<FmhaBwdDQDKDVKernel_>(param, stream);
+            RunWithBwdDQDKDVKernel<FmhaBwdDQDKDVKernel_>(
+                param, stream, workspace.data_ptr());
           });
     };
 
@@ -170,7 +185,6 @@ struct grouped_backward_mask_bias_dropout_dispatch {
                     typename FmhaBwdTypeConfig<ScalarType>::QGradDataType,
                     kBlockSize,
                     64, // kM0
-                    1, // kN0, no use
                     MaxK, // kQKHeaddim
                     true, // kIsGroupMode
                     false, // kIsDeterministic
@@ -184,7 +198,7 @@ struct grouped_backward_mask_bias_dropout_dispatch {
                 ck_tile::FmhaBwdConvertQGradKernel<FmhaBwdConvertQGradPipeline>;
 
             RunWithBwdConvertQGradKernel<FmhaBwdConvertQGradKernel_>(
-                param, stream);
+                param, stream, workspace.data_ptr());
           });
     };
   }
@@ -198,11 +212,15 @@ struct grouped_backward_mask_bias_dropout_dispatch {
           param.out_ptr,
           param.grad_out_ptr,
           param.dot_out_ptr,
+          param.logsumexp_ptr,
+          nullptr, // sink_ptr
+          nullptr, // d_sink_ptr
           1.0f - param.dropout_prob,
           param.seqstart_q_dev_ptr,
           nullptr, // seqlen_q_ptr
           nullptr, // cu_seqlen_q_ptr
           param.Kv,
+          param.Hq,
           param.grad_out_strides[0], // stride_do
           param.out_strides[0], // stride_o
           param.grad_out_strides[1], // nhead_stride_do
@@ -227,7 +245,8 @@ struct grouped_backward_mask_bias_dropout_dispatch {
   template <typename FmhaBwdDQDKDVKernel>
   static void RunWithBwdDQDKDVKernel(
       GroupedBackwardParams& param,
-      hipStream_t stream) {
+      hipStream_t stream,
+      void* workspace) {
     const auto kargs = [&] {
       return FmhaBwdDQDKDVKernel::MakeKargsImpl(
           param.q_ptr,
@@ -238,34 +257,36 @@ struct grouped_backward_mask_bias_dropout_dispatch {
           param.grad_out_ptr,
           param.dot_out_ptr,
           nullptr, // randval_ptr
+          param.grad_q_ptr,
           param.grad_k_ptr,
           param.grad_v_ptr,
           param.grad_bias_ptr,
-          NeedConvertGradQ ? param.grad_q_f32_ptr : param.grad_q_ptr,
+          workspace,
           param.seqstart_q_dev_ptr,
           param.seqstart_k_dev_ptr,
           nullptr, // seqlen_q_ptr
           param.seqlen_k_dev_ptr,
           nullptr, // cu_seqlen_q_ptr
           nullptr, // cu_seqlen_k_ptr
+          param.num_batches,
           param.K,
           param.Kv,
           param.Hq,
           param.Hq / param.Hkv,
           param.scale,
-          param.q_strides[0], // q, k, v, bias, do, dq_f32, dk, dv, dbias
+          param.q_strides[0], // q, k, v, bias, do, dq, dk, dv, dbias
                               // seq-dim stride
           param.k_strides[0],
           param.v_strides[0],
           param.attn_bias_strides[1],
           0, // stride_randval
           param.grad_out_strides[0],
-          NeedConvertGradQ ? param.grad_q_f32_strides[0] : param.q_strides[0],
+          param.q_strides[0],
           param.grad_k_strides[0],
           param.grad_v_strides[0],
           param.attn_bias_strides[1], // assume grad_bias has same strides as
                                       // bias.
-          param.q_strides[1], // q, k, v, bias, do, lse/dot, dq_f32, dk, dv,
+          param.q_strides[1], // q, k, v, bias, do, lse/dot, dq, dk, dv,
                               // dbias nhead-dim strides
           param.k_strides[1],
           param.v_strides[1],
@@ -273,12 +294,11 @@ struct grouped_backward_mask_bias_dropout_dispatch {
           0, // nhead_stride_randval
           param.grad_out_strides[1],
           param.lsed_strides[0], // assume lse/dot is in HM contiguous layout
-          NeedConvertGradQ ? param.grad_q_f32_strides[1] : param.q_strides[1],
+          param.q_strides[1],
           param.grad_k_strides[1],
           param.grad_v_strides[1],
           param.attn_bias_strides[0], // assume grad_bias has same strides as
                                       // bias
-          0, // split_stride_dq_acc
           (param.window_size > 0) ? param.window_size - 1
                                   : -1, // window_left_size
           (param.custom_mask_type == 0) ? -1 : 0, // window_right_size
@@ -303,11 +323,14 @@ struct grouped_backward_mask_bias_dropout_dispatch {
   template <typename FmhaBwdConvertQGradKernel>
   static void RunWithBwdConvertQGradKernel(
       GroupedBackwardParams& param,
-      hipStream_t stream) {
+      hipStream_t stream,
+      void* workspace) {
     const auto kargs = [&] {
       return FmhaBwdConvertQGradKernel::MakeKargs(
-          param.grad_q_f32_ptr,
+          workspace,
           param.grad_q_ptr,
+          param.num_batches,
+          param.Hq,
           param.seqstart_q_dev_ptr,
           param.seqstart_k_dev_ptr,
           nullptr, // seqlen_q_ptr
@@ -316,10 +339,7 @@ struct grouped_backward_mask_bias_dropout_dispatch {
           nullptr, // cu_seqlen_k_ptr
           param.K, // headdim of q/k
           param.q_strides[0],
-          param.grad_q_f32_strides[0],
-          param.q_strides[1],
-          param.grad_q_f32_strides[1],
-          0);
+          param.q_strides[1]);
     }();
 
     dim3 kGridSize = FmhaBwdConvertQGradKernel::GridSize(

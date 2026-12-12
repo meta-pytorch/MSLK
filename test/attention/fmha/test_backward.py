@@ -37,7 +37,9 @@ from .case_generation import (
 from .utils import (
     _filter_unsupported_ops,
     assert_allclose,
+    ck_tile_ops,  # noqa: F401
     cuda_or_mtia_only,
+    deterministic_mode,  # noqa: F401
     disable_tf32,
     ref_attention_bmhk_for_test,
     ref_attention_for_test,
@@ -496,3 +498,105 @@ def test_backward_flydsl_block_diagonal_causal_local_and_unwindowed(head_dim):
                 atol=fmha.flydsl.BwOp.ERROR_ATOL[dtype],
                 rtol=fmha.flydsl.BwOp.ERROR_RTOL[dtype],
             )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_backward_ck_tile_native_gqa(ck_tile_ops, deterministic_mode, dtype):
+    torch.manual_seed(789)
+    q = torch.randn(1, 65, 4, 64, device="cuda", dtype=dtype)
+    k, v = [torch.randn(1, 97, 2, 64, device="cuda", dtype=dtype) for _ in range(2)]
+    rq, rk, rv = [x.float().requires_grad_() for x in (q, k, v)]
+    expected = ref_attention_for_test(
+        rq, rk.repeat_interleave(2, dim=2), rv.repeat_interleave(2, dim=2), scale=0.125
+    )
+    grad = torch.randn_like(q)
+    expected_grads = torch.autograd.grad(expected, (rq, rk, rv), grad.float())
+    args = (None, None, -1, -1, 0, 0, 0.125)
+    out, lse = fmha.ck_tile.FwOp.OPERATOR(q, k, v, *args)
+    grads = fmha.ck_tile.BwOp.OPERATOR(grad, q, k, v, out, lse, *args)
+    tol = 0.008 if dtype == torch.float16 else 0.05
+    torch.testing.assert_close(out.float(), expected, atol=tol, rtol=tol)
+    for actual, ref in zip(grads, expected_grads):
+        torch.testing.assert_close(actual.float(), ref, atol=tol, rtol=tol)
+    if torch.are_deterministic_algorithms_enabled():
+        for _ in range(4):
+            repeated = fmha.ck_tile.BwOp.OPERATOR(grad, q, k, v, out, lse, *args)
+            for actual, expected_grad in zip(repeated, grads):
+                assert torch.equal(
+                    actual.view(torch.int16), expected_grad.view(torch.int16)
+                )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [32, 64, 128, 192, 256])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "aligned",
+        "long",
+        "causal",
+        "bottom_right",
+        "local",
+        "varlen",
+        "varlen_causal",
+        "varlen_local",
+    ],
+)
+def test_backward_ck_tile_deterministic(
+    ck_tile_ops, deterministic_mode, dtype, dim, case
+):
+    torch.manual_seed(123)
+    bias = None
+    q_len, kv_len = 73, 109
+    if case in ("aligned", "long"):
+        # The backward pipeline changes above 2048 rows.
+        q_len = kv_len = 512 if case == "aligned" else 2049
+    elif case.startswith("varlen"):
+        q_lens, kv_lens = (
+            ([113, 2049], [257, 2305])
+            if case == "varlen_local"
+            else ([33, 79], [47, 91])
+        )
+        bias = fmha.attn_bias.BlockDiagonalMask.from_seqlens(
+            q_lens, kv_lens, device="cuda"
+        )
+        if case == "varlen_causal":
+            bias = bias.make_causal()
+        elif case == "varlen_local":
+            bias = bias.make_local_attention_from_bottomright(129)
+        q_len, kv_len = sum(q_lens), sum(kv_lens)
+    else:
+        bias = {
+            "causal": fmha.attn_bias.LowerTriangularMask(),
+            "bottom_right": fmha.attn_bias.LowerTriangularFromBottomRightMask(),
+            "local": fmha.attn_bias.LowerTriangularFromBottomRightLocalAttentionMask(
+                17
+            ),
+        }[case]
+    q = (
+        torch.randn(1, q_len, 4, dim, device="cuda", dtype=dtype)[:, :, ::2]
+        .detach()
+        .requires_grad_()
+    )
+    k, v = [
+        torch.randn(1, kv_len, 2, dim, device="cuda", dtype=dtype, requires_grad=True)
+        for _ in range(2)
+    ]
+    inp = fmha.Inputs(q, k, v, bias, scale=0.125)
+    assert fmha._dispatch_fw(inp, needs_gradient=True) is ck_tile_ops[0]
+    ref_inputs = [x.detach().float().requires_grad_() for x in (q, k, v)]
+    ref = ref_attention_for_test(*ref_inputs, attn_bias=bias, scale=inp.scale)
+    grad = torch.randn_like(q)
+    ref_grads = torch.autograd.grad(ref, ref_inputs, grad.float())
+    out = fmha.memory_efficient_attention(q, k, v, bias, scale=inp.scale)
+    grads = torch.autograd.grad(out, (q, k, v), grad)
+    atol, rtol = (0.008, 0.008) if dtype == torch.float16 else (0.05, 0.04)
+    torch.testing.assert_close(out.float(), ref, atol=atol, rtol=rtol)
+    for actual, expected in zip(grads, ref_grads):
+        torch.testing.assert_close(actual.float(), expected, atol=atol, rtol=rtol)
+    if deterministic_mode:
+        for _ in range(4):
+            repeated = fmha.memory_efficient_attention(q, k, v, bias, scale=inp.scale)
+            repeated_grads = torch.autograd.grad(repeated, (q, k, v), grad)
+            for actual, expected in zip(repeated_grads, grads):
+                assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
