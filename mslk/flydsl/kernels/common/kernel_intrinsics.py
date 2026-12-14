@@ -4,9 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
-"""Arch-generic CDNA/FlyDSL kernel-authoring primitives (wave64).
+"""Shared CDNA/FlyDSL kernel-authoring primitives.
 
 Scalar/vector math intrinsics, DPP cross-lane helpers, wave reductions, global
 loads, and MFMA selection wrappers shared across FlyDSL kernels. Not attention
@@ -76,11 +74,11 @@ def select_f32(cond, a, b):  # pyre-ignore[2,3]
     return arith.select(cond, arith.unwrap(a), arith.unwrap(b))
 
 
-# ── DPP cross-lane helpers (wave64 CDNA only) ────────────────────────────────
+# ── DPP cross-lane helpers ────────────────────────────────────────────────────
 
 
 def _dpp_xor_i32_raw(src_i32, offset: int):  # pyre-ignore[2,3]
-    """Butterfly-XOR within a 16-lane DPP row (wave64), offsets 1,2,4,8 only.
+    """Butterfly-XOR within a 16-lane DPP row, offsets 1,2,4,8 only.
 
     For offsets 16,32 use shuffle_xor/ds_swizzle. DPP control values from AMD ISA.
     """
@@ -121,7 +119,7 @@ def _dpp_xor_i32_raw(src_i32, offset: int):  # pyre-ignore[2,3]
 
 
 def dpp_xor_f32(src, offset: int):  # pyre-ignore[2,3]
-    """F32 butterfly-XOR within a 16-lane DPP row (wave64, offsets 1/2/4/8)."""
+    """F32 butterfly-XOR within a 16-lane DPP row, offsets 1/2/4/8."""
     from flydsl._mlir.dialects import arith as _arith_dialect  # pyre-ignore[21]
 
     raw = arith.unwrap(src) if hasattr(src, "ir_value") else src
@@ -130,25 +128,25 @@ def dpp_xor_f32(src, offset: int):  # pyre-ignore[2,3]
     return fx.Float32(_arith_dialect.BitcastOp(T.f32, out_i32).result)
 
 
-def wave_reduce_max_f32(val):  # pyre-ignore[2,3]
-    """Full wave64 max reduction: DPP XOR (8,4,2,1) then shuffle_xor (32,16)."""
+def wave_reduce_max_f32(val: fx.Float32, warp_size: int = WARP_SIZE) -> fx.Float32:
+    """Full-wave max reduction for wave32 or wave64."""
     for sh in (8, 4, 2, 1):
         val = maxnumf(val, dpp_xor_f32(val, sh))
-    c_w = arith.constant(WARP_SIZE, type=T.i32)
-    for sh in (32, 16):
+    c_w = arith.constant(warp_size, type=T.i32)
+    for sh in (32, 16) if warp_size == 64 else (16,):
         other = val.shuffle_xor(arith.constant(sh, type=T.i32), c_w)
         val = maxnumf(val, fx.Float32(other))
     return val
 
 
-def wave_reduce_sum_f32(val):  # pyre-ignore[2,3]
-    """Full wave64 warp-level sum reduction."""
+def wave_reduce_sum_f32(val: fx.Float32, warp_size: int = WARP_SIZE) -> fx.Float32:
+    """Full-wave sum reduction for wave32 or wave64."""
     for sh in (8, 4, 2, 1):
         val = fx.Float32(
             arith.addf(arith.unwrap(val), arith.unwrap(dpp_xor_f32(val, sh)))
         )
-    c_w = arith.constant(WARP_SIZE, type=T.i32)
-    for sh in (32, 16):
+    c_w = arith.constant(warp_size, type=T.i32)
+    for sh in (32, 16) if warp_size == 64 else (16,):
         other = val.shuffle_xor(arith.constant(sh, type=T.i32), c_w)
         val = fx.Float32(arith.addf(arith.unwrap(val), arith.unwrap(fx.Float32(other))))
     return val
