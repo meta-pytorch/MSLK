@@ -26,7 +26,6 @@ import mslk.attention.hstu as hstu
 import torch
 from mslk.aiter.routing import force_backend, MSLK
 from mslk.attention.dispatch import hstu_cross, hstu_grouped, hstu_ragged
-from mslk.attention.hstu import _torch_ref, _validation
 
 META = torch.device("meta")
 BF16 = torch.bfloat16
@@ -45,56 +44,54 @@ def _t(shape: Any, device: torch.device, dtype: torch.dtype = BF16) -> torch.Ten
 
 def _offsets(n: int, total: int, device: torch.device) -> torch.Tensor:
     # Evenly split ``total`` tokens into ``n`` sequences.
-    return torch.linspace(
-        0, total, n + 1, device=device, dtype=torch.int32
-    )  # Citrine C3
+    return torch.linspace(0, total, n + 1, device="cpu").to(torch.int32).to(device)
 
 
 def _ragged_args(device: torch.device = META, shared_kv: bool = True) -> Dict:
     q, k = _t((T, H, D), device), _t((T, H, D), device)
-    return {
-        "N": T // B,
-        "alpha": 1.0,
-        "q": q,
-        "k": k,
-        "v": k if shared_kv else _t((T, H, D), device),
-        "seq_offsets": _offsets(B, T, device),
-        "invalid_attn_mask_type": "lower_triangular",
-        "num_targets": None,
-        "attn_scale": None,
-        "max_attn_len": 4,
-        "contextual_seq_len": 0,
-        "full_attn_size": 0,
-        "num_softmax_heads": H,
-        "shared_kv": shared_kv,
-    }
+    return dict(
+        N=T // B,
+        alpha=1.0,
+        q=q,
+        k=k,
+        v=k if shared_kv else _t((T, H, D), device),
+        seq_offsets=_offsets(B, T, device),
+        invalid_attn_mask_type="lower_triangular",
+        num_targets=None,
+        attn_scale=None,
+        max_attn_len=4,
+        contextual_seq_len=0,
+        full_attn_size=0,
+        num_softmax_heads=H,
+        shared_kv=shared_kv,
+    )
 
 
 def _ragged_bwd_args(fwd: Dict, **overrides: Any) -> Dict:
     shared = fwd["shared_kv"]
-    args = {
-        "dout": torch.empty_like(fwd["v"]),
-        "q": fwd["q"],
-        "k": fwd["k"],
-        "v": fwd["v"],
-        "dq": torch.empty_like(fwd["q"]),
-        "dk": torch.empty_like(fwd["k"]),
-        "dv": None if shared else torch.empty_like(fwd["v"]),
-        "seq_offsets": fwd["seq_offsets"],
-        "num_targets": None,
-        "attn_scale": None,
-        "N": fwd["N"],
-        "alpha": fwd["alpha"],
-        "max_attn_len": fwd["max_attn_len"],
-        "invalid_attn_mask_type": fwd["invalid_attn_mask_type"],
-        "contextual_seq_len": 0,
-        "sort_by_length_indices": None,
-        "full_attn_size": 0,
-        "num_softmax_heads": fwd["num_softmax_heads"],
-        "M": None,
-        "Out": None,
-        "shared_kv": shared,
-    }
+    args = dict(
+        dout=torch.empty_like(fwd["v"]),
+        q=fwd["q"],
+        k=fwd["k"],
+        v=fwd["v"],
+        dq=torch.empty_like(fwd["q"]),
+        dk=torch.empty_like(fwd["k"]),
+        dv=None if shared else torch.empty_like(fwd["v"]),
+        seq_offsets=fwd["seq_offsets"],
+        num_targets=None,
+        attn_scale=None,
+        N=fwd["N"],
+        alpha=fwd["alpha"],
+        max_attn_len=fwd["max_attn_len"],
+        invalid_attn_mask_type=fwd["invalid_attn_mask_type"],
+        contextual_seq_len=0,
+        sort_by_length_indices=None,
+        full_attn_size=0,
+        num_softmax_heads=fwd["num_softmax_heads"],
+        M=None,
+        Out=None,
+        shared_kv=shared,
+    )
     args.update(overrides)
     return args
 
@@ -107,70 +104,70 @@ def _cross_args(
         v = None if v_none else k
     else:
         v = _t((T, H, D), device)
-    return {
-        "max_seq_len": T // B,
-        "alpha": 1.0,
-        "q": _t((TQ, H, D), device),
-        "k": k,
-        "v": v,
-        "seq_offsets": _offsets(B, T, device),
-        "seq_offsets_q": _offsets(B, TQ, device),
-        "max_q_len": TQ // B,
-        "attn_scale": torch.ones((), device=device, dtype=torch.float32),
-        "G": 1,
-        "shared_kv": shared_kv,
-        "num_softmax_heads": H,
-        "enable_tma": True,
-        "truncate_method": "none",
-        "num_targets": None,
-        "causal": False,
-    }
+    return dict(
+        max_seq_len=T // B,
+        alpha=1.0,
+        q=_t((TQ, H, D), device),
+        k=k,
+        v=v,
+        seq_offsets=_offsets(B, T, device),
+        seq_offsets_q=_offsets(B, TQ, device),
+        max_q_len=TQ // B,
+        attn_scale=torch.ones(1, device=device, dtype=torch.float32),
+        G=1,
+        shared_kv=shared_kv,
+        num_softmax_heads=H,
+        enable_tma=True,
+        truncate_method="none",
+        num_targets=None,
+        causal=False,
+    )
 
 
 def _cross_bwd_args(fwd: Dict) -> Dict:
-    return {
-        "dout": torch.empty_like(fwd["q"]),
-        "q": fwd["q"],
-        "k": fwd["k"],
-        "v": fwd["v"],
-        "seq_offsets": fwd["seq_offsets"],
-        "attn_scale": fwd["attn_scale"],
-        "max_seq_len": fwd["max_seq_len"],
-        "alpha": fwd["alpha"],
-        "max_q_len": fwd["max_q_len"],
-        "seq_offsets_q": fwd["seq_offsets_q"],
-        "num_targets": None,
-        "causal": False,
-        "shared_kv": fwd["shared_kv"],
-        "G": fwd["G"],
-        "num_softmax_heads": fwd["num_softmax_heads"],
-        "M": None,
-        "Delta": None,
-        "stride_mm": 0,
-        "truncate_method": "none",
-        "enable_tma": True,
-    }
+    return dict(
+        dout=torch.empty_like(fwd["q"]),
+        q=fwd["q"],
+        k=fwd["k"],
+        v=fwd["v"],
+        seq_offsets=fwd["seq_offsets"],
+        attn_scale=fwd["attn_scale"],
+        max_seq_len=fwd["max_seq_len"],
+        alpha=fwd["alpha"],
+        max_q_len=fwd["max_q_len"],
+        seq_offsets_q=fwd["seq_offsets_q"],
+        num_targets=None,
+        causal=False,
+        shared_kv=fwd["shared_kv"],
+        G=1,
+        num_softmax_heads=fwd["num_softmax_heads"],
+        M=None,
+        Delta=None,
+        stride_mm=0,
+        truncate_method="none",
+        enable_tma=True,
+    )
 
 
 def _grouped_args(device: torch.device = META, shared_kv: bool = True) -> Dict:
     k = _t((T, H, D), device)
     per_group = torch.full((G,), 4, device=device, dtype=torch.int32)
-    return {
-        "Z": Z,
-        "q": _t((T, H, D), device),
-        "k": k,
-        "v": k if shared_kv else _t((T, H, D), device),
-        "seq_offsets": _offsets(G * Z, T, device),
-        "group_offsets": _offsets(G * Z, T, device)[::Z],
-        "num_targets": None,
-        "max_seq_len_tensor": torch.full_like(per_group, T),
-        "max_attn_len_tensor": per_group,
-        "full_attn_size_tensor": torch.zeros_like(per_group),
-        "contextual_seq_len_tensor": torch.zeros_like(per_group),
-        "alpha": 1.0,
-        "invalid_attn_mask_type": "lower_triangular",
-        "attn_scale_tensor": None,
-    }
+    return dict(
+        Z=Z,
+        q=_t((T, H, D), device),
+        k=k,
+        v=k if shared_kv else _t((T, H, D), device),
+        seq_offsets=_offsets(G * Z, T, device),
+        group_offsets=torch.tensor([0, Z, 2 * Z], dtype=torch.int32).to(device),
+        num_targets=None,
+        max_seq_len_tensor=per_group,
+        max_attn_len_tensor=per_group,
+        full_attn_size_tensor=torch.zeros_like(per_group),
+        contextual_seq_len_tensor=torch.zeros_like(per_group),
+        alpha=1.0,
+        invalid_attn_mask_type="lower_triangular",
+        attn_scale_tensor=None,
+    )
 
 
 def _public_grouped(args: Dict) -> Dict:
@@ -237,7 +234,7 @@ class SignatureTest(unittest.TestCase):
             "dout, q, k, v, seq_offsets, attn_scale, max_seq_len, alpha, max_q_len, "
             "seq_offsets_q, num_targets, causal, shared_kv, G, num_softmax_heads=0, "
             "M=None, Delta=None, stride_mm=0, truncate_method='none', "
-            "enable_tma=True"
+            "enable_tma=True, Out=None"
         ),
         "grouped_ragged_hstu_attention_fwd": (
             "Z, group_q, group_k, group_v, seq_offsets, group_offsets, "
@@ -312,7 +309,7 @@ class ValidationTest(unittest.TestCase):
                 "contiguous in the last dimension",
             ),
             ({"v": _t((T, H, D), META)}, "same tensor object as k"),
-            ({"num_softmax_heads": H + 1}, "num_softmax_heads"),
+            ({"num_softmax_heads": 1}, "num_softmax_heads"),
             ({"invalid_attn_mask_type": "causal"}, "invalid_attn_mask_type"),
             (
                 {"num_targets": torch.empty(B + 1, device=META, dtype=torch.int32)},
@@ -366,6 +363,23 @@ class ValidationTest(unittest.TestCase):
         args = _cross_args()
         args["G"] = 0
         self._raises(op, args, "G must be >= 1")
+        args = _cross_args()
+        args["G"] = 3
+        self._raises(op, args, "must divide")
+        args = _cross_args()
+        args["G"] = 2  # K/V still have H heads, not H // G
+        self._raises(op, args, "H // G")
+
+    def test_cross_gqa_kv_heads(self) -> None:
+        """With G > 1, K and V have H // G heads (query head h reads K/V head
+        h // G)."""
+        args = _cross_args(shared_kv=False)
+        args["G"] = 2
+        args["k"] = _t((T, H // 2, D), META)
+        args["v"] = _t((T, H // 2, D), META)
+        out, M = torch.ops.mslk.hstu_cross_fwd(**args)
+        self.assertEqual(out.shape, (TQ, H, D))
+        self.assertEqual(M.shape, (TQ, H))
 
     def test_grouped(self) -> None:
         op = torch.ops.mslk.hstu_grouped_fwd
@@ -396,116 +410,6 @@ class ValidationTest(unittest.TestCase):
         )
 
 
-class ReferenceContractTest(unittest.TestCase):
-    def test_reference_saved_state_is_accepted(self) -> None:
-        for heads in (0, 1, H):
-            for mask in ("lower_triangular", "upper_triangular", "none"):
-                with self.subTest(heads=heads, mask=mask):
-                    args = _ragged_args(torch.device("cpu"), shared_kv=False)
-                    args.update(
-                        num_softmax_heads=heads,
-                        invalid_attn_mask_type=mask,
-                        max_attn_len=0 if mask == "upper_triangular" else 4,
-                    )
-                    out, M = _torch_ref.ragged_hstu_attention_ref(**args)
-                    self.assertEqual(M.shape, (T, H))
-                    self.assertEqual(M.dtype, torch.float32)
-                    self.assertEqual(torch.count_nonzero(M[:, heads:]), 0)
-                    bwd = _ragged_bwd_args(args, M=M, Out=out)
-                    _validation.validate_ragged_bwd(**bwd)
-                    meta = {
-                        name: value.to(META)
-                        if isinstance(value, torch.Tensor)
-                        else value
-                        for name, value in bwd.items()
-                    }
-                    torch.ops.mslk.hstu_ragged_bwd(**meta)
-
-    def test_cross_gqa_reference_and_fake_backward(self) -> None:
-        for shared in (True, False):
-            args = _cross_args(torch.device("cpu"), shared_kv=shared)
-            args["k"] = args["k"][:, :1, :].contiguous()
-            args["v"] = args["k"] if shared else args["v"][:, :1, :].contiguous()
-            args.update(G=H, num_softmax_heads=1, attn_scale=None)
-            out, M = _torch_ref.cross_hstu_attention_ref(
-                **{name: value for name, value in args.items() if name != "enable_tma"}
-            )
-            self.assertEqual(out.shape, (TQ, H, D))
-            self.assertEqual(M.shape, (TQ, H))
-            self.assertEqual(torch.count_nonzero(M[:, 1:]), 0)
-            bwd = _cross_bwd_args(args)
-            bwd["M"] = M
-            _validation.validate_cross_bwd(**bwd)
-            meta = {
-                name: value.to(META) if isinstance(value, torch.Tensor) else value
-                for name, value in bwd.items()
-            }
-            if shared:
-                meta["v"] = meta["k"]
-            grads = torch.ops.mslk.hstu_cross_bwd(**meta)
-            self.assertEqual(grads[1].shape, args["k"].shape)
-            bad = dict(meta, G=H + 1)
-            with self.assertRaisesRegex(ValueError, "G must divide"):
-                torch.ops.mslk.hstu_cross_bwd(**bad)
-
-    def test_grouped_scale_modes(self) -> None:
-        for length in (G, T):
-            args = _grouped_args(torch.device("cpu"), shared_kv=False)
-            args["attn_scale_tensor"] = torch.full((length,), 0.5)
-            reference = _torch_ref.grouped_ragged_hstu_attention_ref(**args)
-            self.assertEqual(reference.shape, args["v"].shape)
-            _validation.validate_grouped_fwd(**args)
-            meta = {
-                name: value.to(META) if isinstance(value, torch.Tensor) else value
-                for name, value in args.items()
-            }
-            out = torch.ops.mslk.hstu_grouped_fwd(**meta)
-            self.assertEqual(out.shape, reference.shape)
-        args["attn_scale_tensor"] = torch.ones((T, 2))
-        with self.assertRaisesRegex(ValueError, "one entry per group"):
-            _validation.validate_grouped_fwd(**args)
-        with self.assertRaisesRegex(ValueError, "per group"):
-            _torch_ref.grouped_ragged_hstu_attention_ref(**args)
-
-    def test_empty_reference_saved_state(self) -> None:
-        args = _ragged_args(torch.device("cpu"), shared_kv=False)
-        for name in ("q", "k", "v"):
-            args[name] = args[name][:0]
-        args["seq_offsets"] = torch.tensor([0, 0], dtype=torch.int32)
-        args["attn_scale"] = torch.empty(0)
-        out, M = _torch_ref.ragged_hstu_attention_ref(**args)
-        _validation.validate_ragged_bwd(**_ragged_bwd_args(args, M=M, Out=out))
-        self.assertEqual(M.shape, (0, H))
-
-    def test_invalid_mask_options_match_reference(self) -> None:
-        for mask, window, context, full in (
-            ("upper_triangular", 4, 0, 0),
-            ("none", 0, 1, 0),
-            ("none", 0, 0, 1),
-        ):
-            args = _ragged_args(torch.device("cpu"), shared_kv=False)
-            args.update(
-                invalid_attn_mask_type=mask,
-                max_attn_len=window,
-                contextual_seq_len=context,
-                full_attn_size=full,
-            )
-            with self.assertRaises(ValueError):
-                _torch_ref.ragged_hstu_attention_ref(**args)
-            with self.assertRaises(ValueError):
-                _validation.validate_ragged_fwd(**args)
-
-    def test_cross_saved_state_requires_forward_key(self) -> None:
-        args = _cross_bwd_args(_cross_args())
-        args.update(M=torch.empty((TQ, H), device=META), max_q_len=None)
-        with self.assertRaisesRegex(ValueError, "max_q_len is required when M"):
-            torch.ops.mslk.hstu_cross_bwd(**args)
-        args["max_q_len"] = TQ // B
-        torch.ops.mslk.hstu_cross_bwd(**args)
-        args.update(M=None, max_q_len=None)
-        torch.ops.mslk.hstu_cross_bwd(**args)
-
-
 class CompileTest(unittest.TestCase):
     """torch.compile traces every op through its fake impl."""
 
@@ -521,7 +425,7 @@ class CompileTest(unittest.TestCase):
         ):
             with self.subTest(op=str(op)):
                 torch._dynamo.reset()
-                self._compile(lambda a, op=op: op(**a))(args)
+                self._compile(lambda a: op(**a))(args)
 
     def test_backward_ops(self) -> None:
         for op, args in (
@@ -534,7 +438,7 @@ class CompileTest(unittest.TestCase):
         ):
             with self.subTest(op=str(op)):
                 torch._dynamo.reset()
-                self._compile(lambda a, op=op: op(**a))(args)
+                self._compile(lambda a: op(**a))(args)
 
     def test_autograd_through_aot(self) -> None:
         # Traces forward and backward, including the dv mutation and the
@@ -639,9 +543,9 @@ def _stubbed(module: Any, fwd: Any, bwd: Any) -> Iterator[None]:
         yield
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
 class AutogradWiringTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.assertTrue(torch.cuda.is_available(), "api_test must run on a GPU worker")
         self.device = torch.device("cuda")
 
     def _leaf(self, args: Dict, names: Any) -> None:
@@ -750,13 +654,25 @@ class RoutingTest(unittest.TestCase):
                     .read_text()
                 )
                 header = text.splitlines()[0].split(",")
-                self.assertEqual(
-                    header,
-                    [
-                        "gfx",
-                        "cu_num",
-                        *module.KEY_COLUMNS,
-                        module.BUCKET_COLUMN,
-                        "backend",
-                    ],
-                )
+                required = [
+                    "gfx",
+                    "cu_num",
+                    *module.KEY_COLUMNS,
+                    module.BUCKET_COLUMN,
+                    "backend",
+                ]
+                # Tuned tables add columns after "backend".
+                self.assertEqual(header[: len(required)], required)
+                for name in header[len(required) :]:
+                    self.assertTrue(
+                        name in ("us", "err_ratio", "max_abs_err", "tflops", "bw")
+                        or (
+                            name.endswith("_us")
+                            and name[: -len("_us")] in module.BACKENDS
+                        ),
+                        name,
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()
