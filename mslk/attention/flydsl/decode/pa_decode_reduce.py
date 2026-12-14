@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
 """FlyDSL split-K combine (reduce) kernel for paged-attention decode.
 
 Inputs (from decode kernel):
@@ -13,14 +11,14 @@ Inputs (from decode kernel):
   partial_max  : [B, G, max_parts, H_q]     f32   (per-partition global_max)
   partial_sum  : [B, G, max_parts, H_q]     f32   (per-partition exp sum)
   out          : [B, G, H_q, D]             target dtype
-Grid (B,G,H_q); Block (WARP_SIZE=64,1,1). Lane handles _CHUNKS=D//64 head-dim pos.
+Grid (B,G,H_q); one wave per block. Lane handles D//wave_size head-dim positions.
 
 GOTCHA: partial_out is the un-normalized numerator, so combine each partition by
 weight w only (NOT w*partial_sum) — the sum is already folded in.
 
-Fast path (max_parts ≤ 64): lane l owns partition l; warp reduce for global
+Fast path (max_parts ≤ wave size): lane l owns partition l; warp reduce for global
   max/sum; ds_bpermute broadcasts each partition's normalized weight.
-Slow path (max_parts > 64): LDS-staged stats, each lane accumulates independently.
+Slow path (max_parts > wave size): LDS-staged stats, with independent lane accumulation.
 """
 
 from __future__ import annotations
@@ -43,7 +41,13 @@ from flydsl.runtime.device import get_rocm_arch  # pyre-ignore[21]
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr  # pyre-ignore[21]
 from mslk.flydsl import buffer_ops, vector_ops as vector
 
-from .utils import exp_f32, rcp_f32, WARP_SIZE, wave_reduce_max_f32, wave_reduce_sum_f32
+from .utils import (
+    exp_f32,
+    get_warp_size,
+    rcp_f32,
+    wave_reduce_max_f32,
+    wave_reduce_sum_f32,
+)
 
 _DTYPE_MAP = {
     "f32": (torch.float32, fx.Float32),
@@ -66,14 +70,15 @@ def _compile_reduce(
     output_dtype_str: str,
     arch: str,
 ) -> Tuple[Any, Any]:  # pyre-ignore[3]
+    _WARP_SIZE = get_warp_size(arch)
     _HEAD = head_size
     _MAX_PARTS = max_parts
-    _FAST = _MAX_PARTS <= WARP_SIZE
+    _FAST = _MAX_PARTS <= _WARP_SIZE
     # Slow path stages stats in LDS one wave at a time; pad so every lane has a
     # slot and the staging loop needs no bound branch.
-    _PAD_PARTS = ((_MAX_PARTS + WARP_SIZE - 1) // WARP_SIZE) * WARP_SIZE
+    _PAD_PARTS = ((_MAX_PARTS + _WARP_SIZE - 1) // _WARP_SIZE) * _WARP_SIZE
     _OUT_FX = _fx_dtype(output_dtype_str)
-    _CHUNKS = _HEAD // WARP_SIZE
+    _CHUNKS = _HEAD // _WARP_SIZE
 
     allocator = SmemAllocator(
         None,
@@ -83,7 +88,7 @@ def _compile_reduce(
     if not _FAST:
         allocator.ptr = 2 * _PAD_PARTS * 4  # max + sum, f32 each
 
-    @flyc.kernel(known_block_size=(WARP_SIZE, 1, 1))
+    @flyc.kernel(known_block_size=(_WARP_SIZE, 1, 1))
     def _kernel(
         output_ptr: fx.Tensor,
         partial_out_ptr: fx.Tensor,
@@ -103,7 +108,7 @@ def _compile_reduce(
         s_o_g: Int32,
         s_o_hq: Int32,
     ) -> None:
-        lane = gpu.thread_idx.x  # 0..WARP_SIZE-1
+        lane = gpu.thread_idx.x  # 0.._WARP_SIZE-1
         bid_b = gpu.block_idx.x
         bid_g = gpu.block_idx.y
         bid_hq = gpu.block_idx.z
@@ -129,9 +134,9 @@ def _compile_reduce(
             active = lane < c_mp
 
             # Clamp the address the same way the slow path does. The load is
-            # issued by all WARP_SIZE lanes and only masked afterwards, so with
-            # _MAX_PARTS < WARP_SIZE the inactive lanes address up to
-            # (WARP_SIZE - _MAX_PARTS) * s_pm_part past the end of pm/ps. Those
+            # issued by all _WARP_SIZE lanes and only masked afterwards, so with
+            # _MAX_PARTS < _WARP_SIZE the inactive lanes address up to
+            # (_WARP_SIZE - _MAX_PARTS) * s_pm_part past the end of pm/ps. Those
             # resources are max_size=True, so nothing bounds-checks them and the
             # read walks raw memory -- it faults only when the overrun happens to
             # clear the allocator's slab. Re-reading the last valid partition
@@ -147,7 +152,9 @@ def _compile_reduce(
             part_max = arith.select(active, p_max_r, c_neginf)
             part_sum = arith.select(active, p_sum_r, c_zero)
 
-            gmax = arith.unwrap(wave_reduce_max_f32(fx.Float32(part_max)))
+            gmax = arith.unwrap(
+                wave_reduce_max_f32(fx.Float32(part_max), warp_size=_WARP_SIZE)
+            )
             gmax = arith.select(
                 arith.cmpf(arith.CmpFPredicate.OEQ, gmax, c_neginf),
                 c_gmax_floor,
@@ -156,7 +163,9 @@ def _compile_reduce(
             diff = arith.subf(part_max, gmax)
             w_f32 = arith.select(active, arith.unwrap(exp_f32(diff)), c_zero)
             gsum = arith.unwrap(
-                wave_reduce_sum_f32(fx.Float32(arith.mulf(w_f32, part_sum)))
+                wave_reduce_sum_f32(
+                    fx.Float32(arith.mulf(w_f32, part_sum)), warp_size=_WARP_SIZE
+                )
             )
             inv_sum = arith.unwrap(
                 rcp_f32(fx.Float32(arith.select(gsum > c_zero, gsum, c_one)))
@@ -174,17 +183,29 @@ def _compile_reduce(
                 wi32 = rocdl.ds_bpermute(T.i32, src, norm_w32)
                 wf32 = arith.bitcast(T.f32, wi32)
                 poff = po_base_hq + arith.constant(p, type=T.i32) * s_po_part
-                vals = buffer_ops.buffer_load(
-                    po_rsrc, poff + base_hd, vec_width=_CHUNKS, dtype=T.f32
-                )
-                if const_expr(_CHUNKS == 1):
-                    accs[0] = arith.addf(accs[0], arith.mulf(vals, wf32))
-                else:
+                if const_expr(_CHUNKS > 4):
+                    # Wave32 with D=256 has eight values per lane. AMD buffer
+                    # loads support at most four FP32 values per instruction.
                     for c in range_constexpr(_CHUNKS):
-                        val = vector.extract(
-                            vals, static_position=[c], dynamic_position=[]
+                        val = buffer_ops.buffer_load(
+                            po_rsrc,
+                            poff + base_hd + fx.Int32(c),
+                            vec_width=1,
+                            dtype=T.f32,
                         )
                         accs[c] = arith.addf(accs[c], arith.mulf(val, wf32))
+                else:
+                    vals = buffer_ops.buffer_load(
+                        po_rsrc, poff + base_hd, vec_width=_CHUNKS, dtype=T.f32
+                    )
+                    if const_expr(_CHUNKS == 1):
+                        accs[0] = arith.addf(accs[0], arith.mulf(vals, wf32))
+                    else:
+                        for c in range_constexpr(_CHUNKS):
+                            val = vector.extract(
+                                vals, static_position=[c], dynamic_position=[]
+                            )
+                            accs[c] = arith.addf(accs[c], arith.mulf(val, wf32))
 
             for c in range_constexpr(_CHUNKS):
                 out_val = _OUT_FX(arith.unwrap(fx.Float32(accs[c])))
@@ -204,8 +225,8 @@ def _compile_reduce(
             # instead, which duplicates a valid entry into the padding. The padded
             # slots are never read back: the accumulation loops below are
             # range_constexpr over _MAX_PARTS.
-            for step in range_constexpr(_PAD_PARTS // WARP_SIZE):
-                p = fx.Int32(step * WARP_SIZE) + lane
+            for step in range_constexpr(_PAD_PARTS // _WARP_SIZE):
+                p = fx.Int32(step * _WARP_SIZE) + lane
                 p_ld = arith.select(
                     arith.unwrap(p < fx.Int32(_MAX_PARTS)),
                     arith.unwrap(p),
@@ -257,7 +278,7 @@ def _compile_reduce(
                 gsum = arith.addf(gsum, arith.mulf(w, ls_v))
                 poff = po_base_hq + arith.constant(p, type=T.i32) * s_po_part
                 for c in range_constexpr(_CHUNKS):
-                    hd = lane + fx.Int32(c * WARP_SIZE)
+                    hd = lane + fx.Int32(c * _WARP_SIZE)
                     val = buffer_ops.buffer_load(
                         po_rsrc, poff + hd, vec_width=1, dtype=T.f32
                     )
@@ -265,7 +286,7 @@ def _compile_reduce(
 
             safe = arith.select(gsum > c_zero, gsum, c_one)
             for c in range_constexpr(_CHUNKS):
-                hd = lane + fx.Int32(c * WARP_SIZE)
+                hd = lane + fx.Int32(c * _WARP_SIZE)
                 out_val = _OUT_FX(arith.unwrap(fx.Float32(arith.divf(accs[c], safe))))
                 buffer_ops.buffer_store(arith.unwrap(out_val), out_rsrc, o_base + hd)
 
@@ -296,7 +317,8 @@ def _make_reduce_jit_launcher(
     arch: str,
 ):  # pyre-ignore[3]
     kernel, _alloc = _compile_reduce(head_size, max_parts, output_dtype_str, arch)
-    _fast = max_parts <= WARP_SIZE
+    _warp_size = get_warp_size(arch)
+    _fast = max_parts <= _warp_size
 
     @flyc.jit
     def _launcher(
@@ -345,7 +367,9 @@ def _make_reduce_jit_launcher(
             s_o_b,
             s_o_g,
             s_o_hq,
-        ).launch(grid=(grid_b, grid_g, grid_hq), block=(WARP_SIZE, 1, 1), stream=stream)
+        ).launch(
+            grid=(grid_b, grid_g, grid_hq), block=(_warp_size, 1, 1), stream=stream
+        )
 
     return _launcher
 
@@ -365,7 +389,10 @@ def pa_decode_reduce(
     Pass the caller's stream so the reduce is captured on the same stream as the
     compute kernel under CUDA graphs; defaults to the current stream.
     """
+    from mslk.flydsl.common import require_flydsl
     from mslk.flydsl.jit import run_compiled  # pyre-ignore[21]
+
+    require_flydsl()
 
     B, G, max_parts, H_q, D = partial_out.shape
     dtype_str = {torch.float32: "f32", torch.float16: "f16", torch.bfloat16: "bf16"}[

@@ -28,7 +28,7 @@ from flydsl._mlir.dialects import (
 )
 from flydsl.expr import arith as _expr_arith, const_expr
 from flydsl.expr.typing import T
-from flydsl.runtime.device import get_rocm_arch, is_rdna_arch
+from flydsl.runtime.device import get_rocm_arch, get_warp_size as _runtime_warp_size
 from mslk.flydsl import buffer_ops
 
 
@@ -186,14 +186,12 @@ def dtype_to_elem_type(dtype_str: str):
     )
 
 
-def get_warp_size(arch=None):
+def get_warp_size(arch: str | None = None) -> int:
     """Return the wavefront/warp size for the given GPU architecture.
 
-    CDNA (gfx9xx) uses wave64, RDNA (gfx10xx/gfx11xx/gfx12xx) uses wave32.
+    CDNA3/4 use wave64; CDNA5 gfx1250 and RDNA use wave32.
     """
-    if arch is None:
-        arch = get_rocm_arch()
-    return 32 if is_rdna_arch(arch) else 64
+    return _runtime_warp_size(arch)
 
 
 def _create_llvm_ptr(value, address_space: int = 1):
