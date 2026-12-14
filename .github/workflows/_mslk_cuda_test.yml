@@ -141,6 +141,10 @@ jobs:
     - name: Test with PyTest
       if: ${{ inputs.run-target == 'test' }}
       timeout-minutes: 60
+      env:
+        # No autotuning: one config per autotuned Triton kernel and the
+        # heuristic's kernel per CUTLASS GEMM, instead of tuning sweeps.
+        MSLK_AUTOTUNE_ENABLE: "0"
       run: . $PRELUDE; test_all_mslk_modules $BUILD_ENV
 
     - name: Run MSLK Benchmark
