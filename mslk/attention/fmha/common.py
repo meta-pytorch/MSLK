@@ -681,14 +681,22 @@ def bmk2bmhk(tensor, num_heads: int) -> torch.Tensor:
 def check_lastdim_alignment_stride1(
     reasons: List[str], name: str, x: torch.Tensor, alignment: int
 ) -> None:
-    if x.shape[-1] % alignment != 0:
+    shape, stride = x.shape, x.stride()
+    if shape[-1] % alignment != 0:
         reasons.append(f"{name}.shape[-1] % {alignment} != 0")
-    elif x.stride(-2) % alignment != 0:
-        reasons.append(
-            f"{name}.stride(-2) % {alignment} != 0 ({name}.stride() = {x.stride()})"
-        )
+    else:
+        for d, (size, st) in enumerate(zip(shape[:-1], stride)):
+            if size > 1 and st % alignment != 0:
+                reasons.append(
+                    f"{name}.stride({d}) % {alignment} != 0 ({name}.stride() = {stride})"
+                )
+                break
+        if x.storage_offset() % alignment != 0:
+            reasons.append(
+                f"{name}.storage_offset() % {alignment} != 0 ({name}.storage_offset() = {x.storage_offset()})"
+            )
     # We can have stride=0 sometimes if dimension=1
-    if x.stride(-1) > 1:
+    if stride[-1] > 1:
         reasons.append(
-            f"{name}.stride(-1) > 1 ({name}.stride() = {x.stride()}) - you should call `.contiguous()` on the input"
+            f"{name}.stride(-1) > 1 ({name}.stride() = {stride}) - you should call `.contiguous()` on the input"
         )
