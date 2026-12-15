@@ -26,7 +26,7 @@ from mslk.attention.fmha import (  # noqa: F401 -- binds fmha.flydsl attribute
     ALL_FW_OPS,
     flydsl,
 )
-from mslk.attention.fmha.unbind import unbind
+from mslk.attention.fmha.unbind import get_stack_strides, unbind
 
 from .case_generation import (
     _generate_op_device_dtype_biasT_B_Mq_Mkv_H_K_Kv,
@@ -496,3 +496,91 @@ def test_backward_flydsl_block_diagonal_causal_local_and_unwindowed(head_dim):
                 atol=fmha.flydsl.BwOp.ERROR_ATOL[dtype],
                 rtol=fmha.flydsl.BwOp.ERROR_RTOL[dtype],
             )
+
+
+@cuda_or_mtia_only
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("layout", ["BMK", "BM3HK", "BM13K"])
+@pytest.mark.parametrize(
+    "op_fw,op_bw",
+    [(fmha.ck.FwOp, fmha.ck.BwOp)]
+    if torch.version.hip
+    else [
+        (fmha.flash.FwOp, fmha.flash.BwOp),
+        (fmha.flash3.FwOp, fmha.flash3.BwOp),
+        (fmha.cutlass.FwOp, fmha.cutlass.BwOp),
+    ],
+    ids=lambda op: op.NAME,
+)
+def test_backward_packed_qkv_grads_share_storage(
+    op_fw, op_bw, layout: str, compiled: bool
+) -> None:
+    """
+    When Q/K/V are the slices of one packed QKV tensor, the backends that can
+    create dq/dk/dv in a single storage should do so, laid out such that
+    `unbind`'s backward returns a view of it instead of calling `torch.stack`.
+    """
+    if getattr(op_bw, "OPERATOR_PACKED", True) is None:
+        pytest.skip(f"{op_bw.NAME} allocates the gradients itself")
+    device = torch._C._get_accelerator().type
+    dtype = torch.float16
+    B, M, H, K = 2, 128, 4, 64
+    if layout == "BMK":
+        qkv = torch.randn([B, M, 3 * K], device=device, dtype=dtype)
+        packed_shape, dim = [B, M, 3, K], 2
+    elif layout == "BM3HK":
+        qkv = torch.randn([B, M, 3, H, K], device=device, dtype=dtype)
+        packed_shape, dim = qkv.shape, 2
+    else:
+        # A single head, packed after the head dimension: the same memory
+        # layout as [B, M, 3, 1, K], but with other strides
+        qkv = torch.randn([B, M, 1, 3, K], device=device, dtype=dtype)
+        packed_shape, dim = qkv.shape, 3
+    qkv.requires_grad_(True)
+    query, key, value = unbind(qkv.view(packed_shape), dim)
+    if not op_bw.supports(fmha.Inputs(query, key, value)):
+        pytest.skip("inputs not supported")
+
+    grads = {}
+    for name, x in zip("qkv", (query, key, value)):
+        x.register_hook(lambda grad, name=name: grads.__setitem__(name, grad))
+
+    def attention(query, key, value):
+        return fmha.memory_efficient_attention(query, key, value, op=(op_fw, op_bw))
+
+    if compiled:
+        # Every parametrization compiles the same code object, which would
+        # exceed Dynamo's recompile limit
+        torch._dynamo.reset()
+        attention = torch.compile(attention, fullgraph=True, dynamic=False)
+    out = attention(query, key, value)
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+
+    assert get_stack_strides([grads["q"], grads["k"], grads["v"]], dim) is not None, (
+        f"{op_bw.NAME} created dq/dk/dv with strides "
+        f"{[grads[name].stride() for name in 'qkv']}, which unbind cannot "
+        "stack without a copy"
+    )
+
+    # Same values as without the packed layout
+    query_ref, key_ref, value_ref = (
+        x.detach().contiguous().requires_grad_(True) for x in (query, key, value)
+    )
+    out_ref = fmha.memory_efficient_attention(
+        query_ref, key_ref, value_ref, op=(op_fw, op_bw)
+    )
+    out_ref.backward(grad_out)
+    assert qkv.grad is not None
+    for name, grad, grad_ref in zip(
+        "qkv",
+        unbind(qkv.grad.view(packed_shape), dim),
+        (query_ref.grad, key_ref.grad, value_ref.grad),
+    ):
+        assert_allclose(
+            grad,
+            grad_ref,
+            msg=f"{op_bw.NAME}:{layout}:d{name}",
+            atol=op_bw.ERROR_ATOL[dtype],
+            rtol=op_bw.ERROR_RTOL[dtype],
+        )
