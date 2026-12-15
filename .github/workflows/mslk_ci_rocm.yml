@@ -67,6 +67,7 @@ on:
       - 'mslk/quantize/triton/fp8_quantize.py'
       - 'test/quantize/fp8_quantize_correctness_test.py'
       - 'test/quantize/dispatch_test.py'
+      - 'test/quantize/triton/fp8_quantize_test.py'
       # GEMM tests
       - 'test/gemm/gemm_test.py'
       - 'test/gemm/dispatch_test.py'

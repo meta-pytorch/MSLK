@@ -12,6 +12,7 @@ from typing import Optional
 
 import torch
 import triton
+from mslk.aiter.routing import force_backend, MSLK
 
 if torch.cuda.is_available():
     from mslk.quantize.triton.fp8_quantize import (
@@ -292,16 +293,17 @@ class TestFp8Quantize(unittest.TestCase):
         # Large values that only the full tensor contains, so reading elements
         # outside a view changes the scale.
         a[:, 128:] *= 100
-        for view in [a[:, :128], a[::2], a[1::2, 64:192], a.t()[:100]]:
-            a_fp8, a_scale = quantize_fp8_tensor(view)
-            ref_fp8, ref_scale = quantize_fp8_tensor(view.contiguous())
-            self.assertEqual(a_fp8.shape, view.shape)
-            amax = view.abs().max().to(torch.float)
-            torch.testing.assert_close(a_scale, amax / torch.finfo(a_fp8.dtype).max)
-            torch.testing.assert_close(a_scale, ref_scale, atol=0, rtol=0)
-            torch.testing.assert_close(
-                a_fp8.to(torch.float), ref_fp8.to(torch.float), atol=0, rtol=0
-            )
+        with force_backend("quantize_fp8_tensor", MSLK):
+            for view in [a[:, :128], a[::2], a[1::2, 64:192], a.t()[:100]]:
+                a_fp8, a_scale = quantize_fp8_tensor(view)
+                ref_fp8, ref_scale = quantize_fp8_tensor(view.contiguous())
+                self.assertEqual(a_fp8.shape, view.shape)
+                amax = view.abs().max().to(torch.float)
+                torch.testing.assert_close(a_scale, amax / torch.finfo(a_fp8.dtype).max)
+                torch.testing.assert_close(a_scale, ref_scale, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    a_fp8.to(torch.float), ref_fp8.to(torch.float), atol=0, rtol=0
+                )
 
     def test_quantize_fp8_group(self) -> None:
         def _test_quantize_fp8_group(
