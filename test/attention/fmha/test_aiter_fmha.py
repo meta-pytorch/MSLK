@@ -142,11 +142,13 @@ def test_routing_uses_current_device_without_explicit_index():
 
 
 @pytest.mark.parametrize("op", [aiter_fmha.FwOp, aiter_fmha.BwOp])
-def test_aiter_unavailable_on_non_rocm(op):
+def test_aiter_rejected_on_non_rocm(op):
+    query = torch.empty(1, 2, 1, 8, dtype=torch.float16)
+    inp = fmha.Inputs(query=query, key=query, value=query)
     with mock.patch("torch.version.hip", None):
         aiter_common.reset()
         try:
-            assert not op.is_available()
+            assert "AITER is not available" in op.not_supported_reasons(inp)
         finally:
             aiter_common.reset()
 
