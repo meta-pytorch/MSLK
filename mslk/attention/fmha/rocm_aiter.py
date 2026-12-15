@@ -17,21 +17,13 @@ Warm up before CUDA-graph capture.
 
 """
 
+import importlib.util
 from typing import Any, Iterable, List, Mapping, Optional, Set, Tuple
 
 import torch
 
 from .attn_bias import LowerTriangularFromBottomRightMask, LowerTriangularMask
 from .common import AttentionBwOpBase, AttentionFwOpBase, Context, Gradients, Inputs
-
-
-def _is_aiter_fmha_available() -> bool:
-    try:
-        from mslk.aiter.common import is_aiter_available
-
-        return is_aiter_available()
-    except (ImportError, OSError, ValueError, RuntimeError):
-        return False
 
 
 def _check_aiter(reasons: List[str]) -> bool:
@@ -86,7 +78,7 @@ def _check_shape(reasons: List[str], d: Inputs) -> None:
 class FwOp(AttentionFwOpBase):
     """AITER flash-attention forward (gfx950, dense only)."""
 
-    OPERATOR = staticmethod(_is_aiter_fmha_available)
+    OPERATOR = True if importlib.util.find_spec("aiter") else None
     SUPPORTED_DEVICES: Set[str] = {"cuda"}
     SUPPORTED_DTYPES: Set[torch.dtype] = {torch.bfloat16, torch.float16}
     SUPPORTED_MAX_K = 256
@@ -116,10 +108,6 @@ class FwOp(AttentionFwOpBase):
     }
 
     _TEST_K: List[int] = [64, 128, 256]
-
-    @classmethod
-    def is_available(cls) -> bool:
-        return _is_aiter_fmha_available()
 
     @classmethod
     def not_supported_reasons(cls, d: Inputs) -> List[str]:
@@ -160,7 +148,7 @@ class FwOp(AttentionFwOpBase):
 class BwOp(AttentionBwOpBase):
     """AITER flash-attention backward (gfx950, dense only)."""
 
-    OPERATOR = staticmethod(_is_aiter_fmha_available)
+    OPERATOR = True if importlib.util.find_spec("aiter") else None
     SUPPORTED_DEVICES: Set[str] = {"cuda"}
     SUPPORTED_DTYPES: Set[torch.dtype] = {torch.bfloat16, torch.float16}
     SUPPORTED_MAX_K = 256
@@ -182,10 +170,6 @@ class BwOp(AttentionBwOpBase):
     NAME = "aiterB"
 
     _TEST_K: List[int] = [64, 128, 256]
-
-    @classmethod
-    def is_available(cls) -> bool:
-        return _is_aiter_fmha_available()
 
     @classmethod
     def not_supported_reasons(cls, d: Inputs) -> List[str]:
