@@ -691,7 +691,7 @@ def check_lastdim_alignment_stride1(
                     f"{name}.stride({d}) % {alignment} != 0 ({name}.stride() = {stride})"
                 )
                 break
-        if x.storage_offset() % alignment != 0:
+        if not torch.compiler.is_compiling() and x.storage_offset() % alignment != 0:
             reasons.append(
                 f"{name}.storage_offset() % {alignment} != 0 ({name}.storage_offset() = {x.storage_offset()})"
             )
