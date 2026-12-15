@@ -718,8 +718,7 @@ at::Tensor mx6mx6bf16(
   // re-reading per launch is wasted hot-path work).
   static const bool disable_splitk =
       std::getenv("MSLK_DISABLE_SPLITK") != nullptr;
-  static const bool autotune_enable =
-      std::getenv("MSLK_AUTOTUNE_ENABLE") != nullptr;
+  static const bool autotune_enable = autotune_enabled();
 
   // Deep-K, low-occupancy shapes route to CUTLASS split-K (parallel K
   // reduction, CUDA-graph safe; ~1.5x over the single-CTA dense path on GB300).

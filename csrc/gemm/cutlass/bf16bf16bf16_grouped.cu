@@ -750,7 +750,7 @@ at::Tensor dispatch_bf16_grouped_kernel(
 
   // Select kernel to run via heuristics or tuning.
   auto kernel = [&]() {
-    if (std::getenv("MSLK_AUTOTUNE_ENABLE")) {
+    if (autotune_enabled()) {
       return get_kernel_via_tuning(
           arch,
           G,

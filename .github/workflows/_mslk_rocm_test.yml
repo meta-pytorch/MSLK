@@ -151,6 +151,11 @@ jobs:
       # grouped GEMM) compile many kernels under hipcc, so the full sequential
       # suite now exceeds 60 min. See D110137656.
       timeout-minutes: 90
+      env:
+        # No autotuning: one config per autotuned Triton kernel instead of a
+        # tuning sweep, whose compiles were about half of this step on a fresh
+        # runner.
+        MSLK_AUTOTUNE_ENABLE: "0"
       run: . $PRELUDE; test_all_mslk_modules $BUILD_ENV
 
     - name: Run MSLK Benchmark

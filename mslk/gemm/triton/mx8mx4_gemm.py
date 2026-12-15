@@ -44,6 +44,7 @@ from typing import List, Optional
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 from triton import Config  # @manual
 
 # ---------------------------------------------------------------------------
@@ -117,7 +118,7 @@ def _prune_configs_grouped(configs, named_args, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-@triton.autotune(
+@autotune(
     configs=_get_configs(),
     key=["M", "N", "K"],
     prune_configs_by={"early_config_prune": _prune_configs},
@@ -325,7 +326,7 @@ def matmul_mx8mx4bf16(
 # ---------------------------------------------------------------------------
 
 
-@triton.autotune(
+@autotune(
     configs=_get_configs(),
     key=["total_M", "N", "K"],
     prune_configs_by={"early_config_prune": _prune_configs_grouped},

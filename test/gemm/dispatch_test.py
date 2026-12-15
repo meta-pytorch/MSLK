@@ -207,7 +207,7 @@ class AutotuneWarningTest(unittest.TestCase):
         self.addCleanup(enabled.stop)
 
     def test_warns_once_without_autotuning(self) -> None:
-        with mock.patch.dict(os.environ, {AUTOTUNE_ENV: ""}):
+        with mock.patch.dict(os.environ, {AUTOTUNE_ENV: "0"}):
             with self.assertLogs(bf16bf16bf16_grouped_stacked.logger) as logs:
                 bf16bf16bf16_grouped_stacked.warn_if_not_autotuned()
                 bf16bf16bf16_grouped_stacked.warn_if_not_autotuned()

@@ -125,7 +125,7 @@ at::Tensor mx8mx4bf16_grouped_mm(
   at::Tensor WQ_contig = WQ.transpose(-2, -1);
   const int64_t heuristic_M = total_M / G;
   auto kernel = [&]() {
-    if (std::getenv("MSLK_AUTOTUNE_ENABLE")) {
+    if (autotune_enabled()) {
       return get_mx8mx4_grouped_kernel_via_tuning(
           heuristic_M,
           N,

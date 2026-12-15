@@ -34,6 +34,7 @@ from typing import List, Optional
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
+from mslk.utils.triton.autotune import autotune
 from triton import Config  # @manual
 
 # Scale group size in K: must match the quantize_fp8_group/block group_size.
@@ -79,7 +80,7 @@ def _prune_configs(configs, named_args, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-@triton.autotune(
+@autotune(
     configs=_get_configs(),
     key=["G", "N", "K"],
     prune_configs_by={"early_config_prune": _prune_configs},

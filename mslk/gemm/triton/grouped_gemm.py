@@ -13,6 +13,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from mslk.utils.triton.autotune import autotune
 from triton.runtime import driver  # @manual
 
 try:
@@ -243,7 +244,7 @@ def early_config_prune_ws(configs, named_args, dtsize=None, dtype=None, **kwargs
     return pruned_configs
 
 
-@triton.autotune(
+@autotune(
     configs=_AMD_CONFIGS if torch.version.hip else _NV_CONFIGS,
     key=["G", "M_BUCKET", "N", "K"],
     prune_configs_by={"early_config_prune": early_config_prune},
@@ -417,7 +418,7 @@ def _mslk_grouped_gemm(
 
 
 # TODO(shikaili): Too much code duplication. Need to refactor.
-@triton.autotune(
+@autotune(
     configs=_NV_WS_CONFIGS,
     key=["G", "M_BUCKET", "N", "K"],
     prune_configs_by={"early_config_prune": early_config_prune_ws},
@@ -567,7 +568,7 @@ TT_FP8_DTYPE = tl.float8e4b8 if torch.version.hip else tl.float8e4nv
 
 
 # TODO(shikaili): clean up redundant 'b_scale_desc_ptr' argument.
-@triton.autotune(
+@autotune(
     configs=_AMD_CONFIGS if torch.version.hip else _NV_CONFIGS,
     key=["G", "M_BUCKET", "N", "K"],
     prune_configs_by={
@@ -723,7 +724,7 @@ def _mslk_grouped_gemm_fp8_rowwise(
 
 
 # TODO(shikaili): Too much code duplication. Need to refactor.
-@triton.autotune(
+@autotune(
     configs=_NV_WS_CONFIGS,
     key=["G", "M_BUCKET", "N", "K"],
     prune_configs_by={
@@ -1197,7 +1198,7 @@ _AMD_WGRAD_CONFIGS = [
 ]
 
 
-@triton.autotune(
+@autotune(
     configs=_AMD_GRAD_CONFIGS,
     key=["G", "M_BUCKET", "N", "K"],
 )
@@ -1289,7 +1290,7 @@ def _mslk_grouped_gemm_dgrad(
             iterated_tiles += num_tiles
 
 
-@triton.autotune(
+@autotune(
     configs=_AMD_WGRAD_CONFIGS,
     key=["G", "M_BUCKET", "N", "K", "OUTPUT_ACCUM"],
     # When OUTPUT_ACCUM is set the kernel does an in-place read-modify-write

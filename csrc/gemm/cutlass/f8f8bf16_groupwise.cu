@@ -68,7 +68,7 @@ at::Tensor dispatch_fp8_groupwise_kernel(
 
   // Select kernel to run via heuristics or tuning.
   auto kernel = [&]() {
-    if (std::getenv("MSLK_AUTOTUNE_ENABLE")) {
+    if (autotune_enabled()) {
       return get_kernel_via_tuning(arch, M, N, K, XQ, WQ, x_scale, w_scale);
     } else {
       return get_kernel_via_heuristic(arch, M, N, K);
