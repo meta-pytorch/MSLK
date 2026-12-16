@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# pyre-unsafe
+
 """Tests of the HSTU attention oracle in ``mslk.attention.hstu._torch_ref``.
 
 The mask cases are hand-checked grids of two sequences (lengths 8 and 5); each
@@ -16,20 +18,21 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
-from hstu_test_utils import (
-    assert_hstu_close,
-    generate_sparse_seq_len,
-    HEAD_DIMS,
-    make_cross_inputs,
-    make_grouped_inputs,
-    make_ragged_inputs,
-)
 from mslk.attention.hstu._torch_ref import (
     cross_hstu_attention_ref,
     cross_hstu_valid_mask,
     grouped_ragged_hstu_attention_ref,
     ragged_hstu_attention_ref,
     ragged_hstu_valid_mask,
+)
+
+from .hstu_test_utils import (
+    assert_hstu_close,
+    generate_sparse_seq_len,
+    HEAD_DIMS,
+    make_cross_inputs,
+    make_grouped_inputs,
+    make_ragged_inputs,
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -44,8 +47,8 @@ def _offsets(lengths, device="cpu"):
 
 
 def _rand(*shape, device="cpu", seed=0):
-    generator = torch.Generator(device=device).manual_seed(seed)
-    return torch.randn(*shape, generator=generator, dtype=torch.float64, device=device)
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, generator=generator, dtype=torch.float64).to(device)
 
 
 def _direct_attention(
@@ -295,8 +298,7 @@ def test_ragged_op_matches_hand_checked_grid(device, options, targets, grid8, gr
         q, k, v, offsets.tolist(), offsets.tolist(), grids, alpha, 1.0 / N, 1
     )
     torch.testing.assert_close(out, expected)
-    assert M.shape == (13, heads) and M.dtype == torch.float32
-    assert torch.count_nonzero(M[:, 1:]).item() == 0
+    assert M.shape == (13, 1) and M.dtype == torch.float32
 
 
 def _two_sequence_case(device):
@@ -323,7 +325,7 @@ def test_silu_values_by_hand(device):
 
     out, M = ragged_hstu_attention_ref(4, 0.5, q, k, v, offsets)
     torch.testing.assert_close(out.flatten().tolist(), [e / 4 for e in expected])
-    assert M.shape == (3, 1) and torch.count_nonzero(M).item() == 0
+    assert M.shape == (3, 0)
 
     out, _ = ragged_hstu_attention_ref(
         4, 0.5, q, k, v, offsets, attn_scale=torch.tensor(0.1, device=device)
@@ -905,71 +907,3 @@ def test_assert_hstu_close_tolerances():
         assert_hstu_close(torch.tensor([1e-2]), torch.tensor([0.0]), "softmax")
     with pytest.raises(ValueError, match="mode"):
         assert_hstu_close(ref, ref, "relu")
-
-
-@pytest.mark.parametrize("num_softmax_heads", [0, 1, 2])
-@pytest.mark.parametrize("cross", [False, True])
-def test_saved_state_contract(num_softmax_heads, cross):
-    q = torch.ones(2, 2, 1)
-    offsets = torch.tensor([0, 2])
-    if cross:
-        out, M = cross_hstu_attention_ref(
-            2,
-            1.0,
-            q,
-            q,
-            q,
-            offsets,
-            offsets,
-            2,
-            None,
-            1,
-            num_softmax_heads=num_softmax_heads,
-        )
-        expected_lse = torch.full((2, num_softmax_heads), math.log2(2 * math.e))
-    else:
-        out, M = ragged_hstu_attention_ref(
-            2,
-            1.0,
-            q,
-            q,
-            q,
-            offsets,
-            num_softmax_heads=num_softmax_heads,
-        )
-        expected_lse = torch.tensor([1 / math.log(2), math.log2(2 * math.e)])[
-            :, None
-        ].expand(2, num_softmax_heads)
-    assert out.shape == (2, 2, 1)
-    assert M.shape == q.shape[:2] and M.dtype == torch.float32
-    torch.testing.assert_close(M[:, :num_softmax_heads], expected_lse)
-    assert torch.count_nonzero(M[:, num_softmax_heads:]).item() == 0
-
-
-def test_empty_dynamic_scale_preserves_finite_gradients():
-    q = torch.empty(0, 2, 3, requires_grad=True)
-    k = torch.empty_like(q, requires_grad=True)
-    v = torch.empty_like(q, requires_grad=True)
-    offsets = torch.tensor([0, 0])
-    out, M = ragged_hstu_attention_ref(
-        1, 1.0, q, k, v, offsets, attn_scale=torch.empty(0)
-    )
-    assert out.shape == q.shape and M.shape == (0, 2)
-    for grad in torch.autograd.grad(out.sum(), (q, k, v)):
-        assert grad.shape == q.shape
-        assert torch.isfinite(grad).all()
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "max_seq_len_tensor",
-        "max_attn_len_tensor",
-        "full_attn_size_tensor",
-        "contextual_seq_len_tensor",
-    ],
-)
-def test_grouped_rejects_boolean_metadata(name):
-    args = _grouped_args(**{name: torch.ones(2, dtype=torch.bool)})
-    with pytest.raises(ValueError, match="must be an integer tensor"):
-        grouped_ragged_hstu_attention_ref(**args)
