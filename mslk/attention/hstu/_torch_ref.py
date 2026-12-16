@@ -4,10 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# pyre-strict
+
 """Pure-PyTorch definition of jagged HSTU attention.
 
-This module defines reference semantics for HSTU attention ops and provides
-a correctness oracle for optimized implementations.
+This module is the semantic oracle for the HSTU attention ops: every public
+test compares against it, and it is the correctness fallback of the MSLK path.
 It favors readability over speed. Each sequence is attended to on its own (no
 padding), in fp32 (fp64 inputs stay fp64), and autograd provides the backward.
 
@@ -131,7 +133,7 @@ def _attend(
     """One sequence. q ``[n_q, H, D]``, k ``[n_kv, H, D]``, v ``[n_kv, H, V]``.
 
     Returns the output ``[n_q, H, V]`` and the base-2 LSE
-    ``[n_q, H]`` (zero for SiLU heads). Softmax rows with no valid key output 0 and
+    ``[n_q, num_softmax_heads]``. Softmax rows with no valid key output 0 and
     have an LSE of -inf.
     """
     scores = alpha * torch.einsum("qhd,khd->hqk", q, k)
@@ -152,14 +154,7 @@ def _attend(
 
     weights = torch.cat([probs, silu])
     out = torch.einsum("hqk,khv->qhv", weights, v)
-    M = torch.cat(
-        [
-            lse2.transpose(0, 1),
-            scores.new_zeros((q.shape[0], q.shape[1] - num_softmax_heads)),
-        ],
-        dim=1,
-    )
-    return out, M
+    return out, lse2.transpose(0, 1)
 
 
 def _compute_dtype(x: torch.Tensor) -> torch.dtype:
@@ -172,11 +167,7 @@ def _check_offsets(name: str, seq_offsets: torch.Tensor, total: int) -> List[int
             f"{name} must be 1-D with at least 2 entries, "
             f"got shape {tuple(seq_offsets.shape)}"
         )
-    if (
-        seq_offsets.dtype == torch.bool
-        or seq_offsets.is_floating_point()
-        or seq_offsets.is_complex()
-    ):
+    if seq_offsets.is_floating_point() or seq_offsets.is_complex():
         raise ValueError(f"{name} must be an integer tensor, got {seq_offsets.dtype}")
     offsets = seq_offsets.tolist()
     if offsets[0] != 0 or offsets[-1] != total:
@@ -198,12 +189,6 @@ def _check_targets(
         raise ValueError(
             f"{name} must have shape [{len(lengths)}], got {tuple(num_targets.shape)}"
         )
-    if (
-        num_targets.dtype == torch.bool
-        or num_targets.is_floating_point()
-        or num_targets.is_complex()
-    ):
-        raise ValueError(f"{name} must be an integer tensor, got {num_targets.dtype}")
     targets = num_targets.tolist()
     for b, (t, n) in enumerate(zip(targets, lengths)):
         if not 0 <= t <= n:
@@ -360,11 +345,9 @@ def ragged_hstu_attention_ref(
     Returns:
         ``(out, M)``: ``out`` is ``[total_tokens, H, V]`` in ``q.dtype``; ``M`` is
         the fp32 base-2 LSE ``log2(sum(exp(s)))`` over the valid keys of each
-        softmax head, ``[total_tokens, H]`` with zeros for SiLU heads.
+        softmax head, ``[total_tokens, num_softmax_heads]``.
     """
     _check_qkv(q, k, v, shared_kv, same_tokens=True)
-    if N < 1:
-        raise ValueError(f"N must be >= 1, got {N}")
     total, heads = q.shape[0], q.shape[1]
     offsets = _check_offsets("seq_offsets", seq_offsets, total)
     lengths = [e - s for s, e in zip(offsets[:-1], offsets[1:])]
@@ -386,7 +369,8 @@ def ragged_hstu_attention_ref(
     seq_options = []
     for start, end in zip(offsets[:-1], offsets[1:]):
         if attn_scale is None:
-            scale: Scale = 1.0 / N
+            # N == 0 leaves only empty sequences, which never use the scale.
+            scale: Scale = 1.0 / N if N > 0 else 0.0
         elif attn_scale.ndim == 0:
             scale = attn_scale.to(_compute_dtype(q))
         else:
@@ -552,8 +536,9 @@ def grouped_ragged_hstu_attention_ref(
         q, k, v, num_targets, alpha, invalid_attn_mask_type: as in
             :func:`ragged_hstu_attention_ref`.
         seq_offsets: ``[G * Z + 1]`` cumulative token offsets of every sequence.
-        group_offsets: ``[G + 1]`` token offset of each group's first sequence;
-            must equal ``seq_offsets[::Z]``.
+        group_offsets: ``[G + 1]`` group boundaries (any integer values and
+            device, e.g. sequence indices ``[0, Z, 2Z, ...]`` or token offsets
+            ``seq_offsets[::Z]``); only its length is used.
         max_seq_len_tensor: ``[G]`` per-group max length; every sequence of
             group g must fit.
         max_attn_len_tensor, full_attn_size_tensor, contextual_seq_len_tensor:
@@ -580,8 +565,11 @@ def grouped_ragged_hstu_attention_ref(
             f"seq_offsets must describe G * Z = {num_groups} * {Z} sequences, "
             f"got {batch}"
         )
-    if _check_offsets("group_offsets", group_offsets, total) != offsets[::Z]:
-        raise ValueError("group_offsets must equal seq_offsets[::Z]")
+    if group_offsets.ndim != 1 or group_offsets.numel() != num_groups + 1:
+        raise ValueError(
+            f"group_offsets must have shape [{num_groups + 1}] (G + 1), "
+            f"got {tuple(group_offsets.shape)}"
+        )
 
     def per_group(name: str, values: torch.Tensor) -> List[int]:
         if values.ndim != 1 or values.numel() != num_groups:
@@ -589,17 +577,11 @@ def grouped_ragged_hstu_attention_ref(
                 f"{name} must have shape [{num_groups}] (one per group), "
                 f"got {tuple(values.shape)}"
             )
-        if (
-            values.dtype == torch.bool
-            or values.is_floating_point()
-            or values.is_complex()
-        ):
+        if values.is_floating_point() or values.is_complex():
             raise ValueError(f"{name} must be an integer tensor, got {values.dtype}")
         return values.tolist()
 
     max_seq_lens = per_group("max_seq_len_tensor", max_seq_len_tensor)
-    if any(n < 1 for n in max_seq_lens):
-        raise ValueError("max_seq_len_tensor entries must be >= 1")
     windows = per_group("max_attn_len_tensor", max_attn_len_tensor)
     full_sizes = per_group("full_attn_size_tensor", full_attn_size_tensor)
     contexts = per_group("contextual_seq_len_tensor", contextual_seq_len_tensor)
