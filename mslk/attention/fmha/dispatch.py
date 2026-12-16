@@ -21,6 +21,7 @@ from torch._utils_internal import justknobs_check
 from . import (
     attn_bias,
     ck,
+    ck_tile,
     cutlass,
     flash,
     flash3,
@@ -54,6 +55,7 @@ except ImportError:
 
 _USAGE_DATASET = "mslk_fmha_dispatch"
 _USAGE_KILLSWITCH = "mslk/fmha:report_dispatch"
+_CK_TILE_KNOB = "mslk/fmha:enable_ck_tile"
 _USAGE_MAX_EVENTS = 20
 _USAGE_STACK_DEPTH = 30
 _usage_seen: set[tuple[str, str, str]] = set()
@@ -263,6 +265,8 @@ def _dispatch_fw_priority_list(
                 flydsl.FwOp,
             ]
         )
+        if ck_tile.FwOp.is_available() and justknobs_check(_CK_TILE_KNOB):
+            priority_list_ops.appendleft(ck_tile.FwOp)
         if _should_use_aiter(inp):
             priority_list_ops.appendleft(rocm_aiter.FwOp)
     # pyrefly: ignore [bad-argument-type]
@@ -345,6 +349,8 @@ def _dispatch_bw(
             ck.BwOp,
             flydsl.BwOp,
         ]
+        if ck_tile.BwOp.is_available() and justknobs_check(_CK_TILE_KNOB):
+            priority_list_ops.insert(0, ck_tile.BwOp)
         if _should_use_aiter(inp):
             priority_list_ops.insert(0, rocm_aiter.BwOp)
 

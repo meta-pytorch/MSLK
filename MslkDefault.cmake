@@ -125,6 +125,10 @@ if(NOT DEFINED ENV{MSLK_BUILD_HIP_FMHA} OR NOT "$ENV{MSLK_BUILD_HIP_FMHA}" STREQ
     list(JOIN mslk_hip_fmha_archs "," _fmha_archs_csv)
     list(APPEND HIP_HCC_FLAGS_FMHA
       -fPIC
+      # Match CK kernel traits between host and device compilation.
+      -DCK_CMAKE_GPU_TARGET_IDS=0x0942
+      # Legacy inference pipelines require the original WarpGemm attributes.
+      -DUSE_NEW_UNIFIED_FRAMEWORK=0
       -DMSLK_CK_FMHA_ARCHS=\"${_fmha_archs_csv}\"
       -DFMHA_LIMIT_MAX_HEADDIM_TO_256=1)
 
@@ -178,6 +182,18 @@ endif()
 # Build Shared Library
 ################################################################################
 
+set(mslk_ck_tile_built FALSE)
+if(MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM
+    AND (NOT DEFINED ENV{MSLK_BUILD_HIP_FMHA} OR NOT "$ENV{MSLK_BUILD_HIP_FMHA}" STREQUAL "0"))
+  foreach(_arch IN LISTS _requested_archs)
+    if(_arch MATCHES "^gfx1250(:.*)?$")
+      add_subdirectory(cmake/ck_tile)
+      set(mslk_ck_tile_built TRUE)
+      break()
+    endif()
+  endforeach()
+endif()
+
 gpu_cpp_library(
   PREFIX
     mslk
@@ -204,6 +220,11 @@ if(mslk_hip_fmha_built)
     mslk_hip_fmha
     -Wl,--no-whole-archive)
   target_compile_definitions(mslk PRIVATE MSLK_HIP_FMHA_ENABLED)
+endif()
+
+if(mslk_ck_tile_built)
+  target_link_libraries(mslk PRIVATE
+    -Wl,--whole-archive mslk_ck_tile -Wl,--no-whole-archive)
 endif()
 
 ################################################################################

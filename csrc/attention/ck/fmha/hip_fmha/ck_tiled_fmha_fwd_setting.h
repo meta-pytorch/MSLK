@@ -82,6 +82,8 @@ using FmhaFwdWarpTile3 = ck_tile::sequence<16, 16, 32>;
 template <typename Base>
 struct MslkBlockFmhaPipelineAdapter : Base {
   using Base::operator();
+  // These legacy pipelines ignore the sink argument in the adapter below.
+  static constexpr bool kHasSink = false;
 
   template <
       typename QDramBlockWindow,

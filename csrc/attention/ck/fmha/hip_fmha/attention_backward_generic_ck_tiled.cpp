@@ -162,18 +162,6 @@ efficient_attention_backward_ck(
     grad_v = at::empty(value.sizes(), value.options());
   }
 
-  at::Tensor grad_q_f32;
-  const bool use_grad_q_f32 =
-      (query.scalar_type() == at::ScalarType::BFloat16 ||
-       query.scalar_type() == at::ScalarType::Half);
-
-  if (use_grad_q_f32) {
-    grad_q_f32 = at::empty(grad_q.sizes(), opts.dtype(at::kFloat));
-    grad_q_f32.fill_(0);
-  } else {
-    grad_q.fill_(0);
-  };
-
   // CK-FlashAttn requires q/k/v to have same shapes with dQ/dK/dV respectively
   TORCH_CHECK(query.sizes() == grad_q.sizes());
   TORCH_CHECK(query.strides() == grad_q.strides());
@@ -236,11 +224,6 @@ efficient_attention_backward_ck(
     p.grad_k_ptr = is_mqa_gqa ? tmp_grad_k.data_ptr() : grad_k.data_ptr();
     p.grad_v_ptr = is_mqa_gqa ? tmp_grad_v.data_ptr() : grad_v.data_ptr();
 
-    if (use_grad_q_f32)
-      p.grad_q_f32_ptr = grad_q_f32.data_ptr();
-    else
-      p.grad_q_f32_ptr = nullptr;
-
     p.q_strides = {
         static_cast<int>(query.stride(0)),
         static_cast<int>(query.stride(1)),
@@ -271,14 +254,6 @@ efficient_attention_backward_ck(
         static_cast<int>(logsumexp.stride(0)),
         static_cast<int>(logsumexp.stride(1)),
         static_cast<int>(logsumexp.stride(2))};
-
-    if (use_grad_q_f32) {
-      p.grad_q_f32_strides = {
-          static_cast<int>(grad_q_f32.stride(0)),
-          static_cast<int>(grad_q_f32.stride(1)),
-          static_cast<int>(grad_q_f32.stride(2)),
-          static_cast<int>(grad_q_f32.stride(3))};
-    }
 
     if (is_mqa_gqa) {
       p.grad_k_strides = {
@@ -388,13 +363,6 @@ efficient_attention_backward_ck(
     p.lsed_strides = {
         static_cast<int>(logsumexp.stride(1)),
         static_cast<int>(logsumexp.stride(2))};
-
-    if (use_grad_q_f32) {
-      p.grad_q_f32_strides = {
-          static_cast<int>(grad_q_f32.stride(1)),
-          static_cast<int>(grad_q_f32.stride(2)),
-          static_cast<int>(grad_q_f32.stride(3))};
-    }
 
     if (is_mqa_gqa) {
       p.grad_k_strides = {
@@ -506,11 +474,6 @@ efficient_attention_backward_ck(
     p.grad_k_ptr = is_mqa_gqa ? tmp_grad_k.data_ptr() : grad_k.data_ptr();
     p.grad_v_ptr = is_mqa_gqa ? tmp_grad_v.data_ptr() : grad_v.data_ptr();
     p.grad_bias_ptr = bias_requires_grad ? grad_bias.data_ptr() : nullptr;
-
-    if (use_grad_q_f32)
-      p.grad_q_f32_ptr = grad_q_f32.data_ptr();
-    else
-      p.grad_q_f32_ptr = nullptr;
   };
 
   auto inDataType = query.scalar_type();
