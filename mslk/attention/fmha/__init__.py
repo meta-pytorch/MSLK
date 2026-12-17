@@ -656,16 +656,20 @@ def _detect_lse_packed_or_raise(lse: torch.Tensor, inp: Inputs) -> Optional[bool
     Returns `None` if the format is not relevant (eg not varlen)
     Raises an exception if the `lse` has the wrong shape
     """
-    shape_mismatch_err = (
-        "Input tensors have incompatible shapes.\n"
-        f"  lse.shape    : {lse.shape}\n"
-        f"  query.shape  : {inp.query.shape}\n"
-        f"  attn_bias    : {type(inp.attn_bias)}"
-    )
+
+    def shape_mismatch_err() -> ValueError:
+        # Only built when raising: torch.compile cannot trace the formatting
+        return ValueError(
+            "Input tensors have incompatible shapes.\n"
+            f"  lse.shape    : {lse.shape}\n"
+            f"  query.shape  : {inp.query.shape}\n"
+            f"  attn_bias    : {type(inp.attn_bias)}"
+        )
+
     # 1. Check ndim & head dimensions
     # In any case, LSE should be [*, *GH]
     if lse.ndim != (inp.query.ndim - 1) or lse.shape[1:-1] != inp.query.shape[2:-1]:
-        raise ValueError(shape_mismatch_err)
+        raise shape_mismatch_err()
     lse_bm = [lse.shape[0], lse.shape[-1]]
     lse_packed_shape = [inp.query.shape[0], inp.query.shape[1]]
     lse_packed = lse_bm[0] == lse_packed_shape[0] and lse_bm >= lse_packed_shape
@@ -682,10 +686,10 @@ def _detect_lse_packed_or_raise(lse: torch.Tensor, inp: Inputs) -> Optional[bool
             return True
         elif lse_padded:
             return False
-        raise ValueError(shape_mismatch_err)
+        raise shape_mismatch_err()
     # 3. For non-varlen, shape must be [B, *GH] with query.shape=[B, M, *GH, K]
     if not lse_packed:
-        raise ValueError(shape_mismatch_err)
+        raise shape_mismatch_err()
     return None
 
 
