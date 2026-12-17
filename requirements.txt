@@ -12,7 +12,7 @@ ninja
 numpy
 parameterized
 pyre-extensions
-scikit-build
+scikit-build>=1
 setuptools
 setuptools_git_versioning>=3.0.0
 tabulate

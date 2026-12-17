@@ -592,7 +592,7 @@ __verify_library_symbols () {
     fi
 
     # shellcheck disable=SC2035,SC2061,SC2062,SC2155,SC2178
-    local mslk_so_files=$(find . -name *.so | grep .*cmake-build/.*)
+    local mslk_so_files=$(find . -name '*.so' -path '*/_skbuild/*' -not -path '*/cmake-install/*')
     readarray -t mslk_so_files <<<"$mslk_so_files"
 
     # Iterate through the built .SO files to check for the symbol's existence
@@ -623,9 +623,9 @@ __verify_library_symbols () {
 __run_mslk_postbuild_checks () {
   # Find the .SO file
   # shellcheck disable=SC2035,SC2061,SC2062,SC2155,SC2178
-  local mslk_so_files=$(find . -name *.so | grep .*cmake-build/.*)
+  local mslk_so_files=$(find . -name '*.so' -path '*/_skbuild/*' -not -path '*/cmake-install/*')
   readarray -t mslk_so_files <<<"$mslk_so_files"
-  if [ "${#mslk_so_files[@]}" -le 0 ]; then
+  if [ -z "${mslk_so_files[0]}" ]; then
     echo "[CHECK] .SO library is missing from the build path!"
     return 1
   fi
