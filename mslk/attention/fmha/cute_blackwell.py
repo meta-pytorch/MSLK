@@ -38,6 +38,7 @@ from .common import (
     AttentionFwOpBase,
     bmghk2bmhk,
     bmhk2bhk,
+    _new_packed_grads,
     Context,
     Gradients,
     Inputs,
@@ -790,6 +791,18 @@ class BwOp(AttentionBwOpBase):
         assert query_ndim in [4, 5]
         dq_shape, dk_shape, dv_shape = inp.query.shape, inp.key.shape, inp.value.shape
         deterministic = torch.are_deterministic_algorithms_enabled()
+        packed_grads = (
+            _new_packed_grads(inp.query)
+            if ctx.qkv_share_storage
+            and query_ndim == 4
+            # The dedicated SM100 head_dim=256 backward kernel assumes contiguous
+            # gradients
+            and not (
+                inp.query.shape[-1] == 256
+                and torch.cuda.get_device_capability(inp.query.device)[0] in (10, 11)
+            )
+            else None
+        )
         (
             inp,
             cu_seqlens_q,
@@ -814,6 +827,14 @@ class BwOp(AttentionBwOpBase):
             ctx.out, _ = bmhk2bhk(ctx.out, handle_mqa=False)
 
         if inp.query.numel() and inp.key.numel():
+            kernel_grads = {}
+            if packed_grads is not None:
+                kernel_grads = dict(
+                    zip(
+                        ("dq", "dk", "dv"),
+                        (g.squeeze(0) if is_varlen else g for g in packed_grads),
+                    )
+                )
             grads = Gradients(
                 *cls.OPERATOR(
                     dout=grad,
@@ -831,8 +852,12 @@ class BwOp(AttentionBwOpBase):
                     window_right=window_right,
                     bottom_right=_is_bottom_right(inp.attn_bias),
                     deterministic=deterministic,
+                    **kernel_grads,
                 )
             )
+            if packed_grads is not None:
+                # The kernel wrote into them
+                grads = Gradients(*packed_grads)
         else:
             grads = Gradients(
                 dq=torch.zeros_like(inp.query),
