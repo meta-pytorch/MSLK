@@ -29,7 +29,8 @@ from mslk.attention.fmha import ALL_BW_OPS, ALL_FW_OPS
 from mslk.attention.fmha.attn_bias_utils import pack_kv_cache
 from mslk.attention.fmha.common import AttentionFwOpBase, pack_fp8_tensorwise_per_head
 from mslk.attention.fmha.dispatch import _dispatch_fw_priority_list, _usage_seen
-from mslk.attention.fmha.unbind import unbind
+from mslk.attention.fmha.unbind import get_stack_strides, stack_or_none, unbind
+from mslk.attention.fmha.utils.op_common import _get_storage_base
 from scipy.stats import binomtest  # type: ignore
 from torch.utils.checkpoint import checkpoint
 
@@ -2844,3 +2845,46 @@ def test_ck_tile_nondefault_stream_and_graph(ck_tile_ops, deterministic_mode):
                     getattr(grads, name).view(torch.int16),
                     expected_grad.view(torch.int16),
                 )
+
+
+@pytest.mark.parametrize("dim", [-1, 0])
+def test_unbind_vector_backward(dim: int) -> None:
+    x = torch.arange(3.0, requires_grad=True)
+    grad = torch.tensor([2.0, 3.0, 5.0])
+    tensors = unbind(x, dim)
+    torch.autograd.backward(tensors, grad.unbind(dim))
+    torch.testing.assert_close(x.grad, grad)
+
+
+@pytest.mark.parametrize("shape", [(3,), (2, 3), (2, 3, 4)])
+def test_stack_or_none_negative_dim(shape) -> None:
+    x = torch.randn(shape, requires_grad=True)
+    for dim in range(-x.ndim, 0):
+        tensors = x.unbind(dim)
+        assert get_stack_strides(tensors, dim) == x.stride()
+        stacked = stack_or_none(tensors, dim)
+        assert stacked is not None
+        torch.testing.assert_close(stacked, torch.stack(tensors, dim))
+        assert _get_storage_base(stacked) == _get_storage_base(x)
+        grad = torch.arange(x.numel(), dtype=x.dtype).reshape(x.shape)
+        stacked.backward(grad)
+        torch.testing.assert_close(x.grad, grad)
+        x.grad = None
+
+
+@pytest.mark.parametrize("dim", [-2, -1, 0, 1])
+def test_stack_or_none_overlapping_views(dim: int) -> None:
+    x = torch.arange(4.0).unfold(0, 3, 1).requires_grad_()
+    tensors = x.unbind(dim)
+    stacked = stack_or_none(tensors, dim)
+    assert stacked is not None
+    torch.testing.assert_close(stacked, torch.stack(tensors, dim))
+    assert _get_storage_base(stacked) == _get_storage_base(x)
+    grad = torch.arange(x.numel(), dtype=x.dtype).reshape(x.shape)
+    stacked.backward(grad)
+    torch.testing.assert_close(x.grad, grad)
+
+
+def test_get_stack_strides_negative_dim_out_of_range() -> None:
+    tensors = torch.arange(4.0).unfold(0, 3, 1).unbind(-1)
+    assert get_stack_strides(tensors, -3) is None
