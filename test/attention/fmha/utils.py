@@ -491,6 +491,10 @@ sm90_or_better_only = wrong_hardware(
 sm100_or_better_only = wrong_hardware(
     compute_capability < (10, 0), reason="requires sm100+"
 )
+sm100_family_only = wrong_hardware(
+    not ((10, 0) <= compute_capability <= (11, 0)),
+    reason="requires sm100/sm103/sm110 (tcgen05)",
+)
 skip_if_sm100_or_better = wrong_hardware(
     compute_capability >= (10, 0), reason="not supported on Blackwell"
 )

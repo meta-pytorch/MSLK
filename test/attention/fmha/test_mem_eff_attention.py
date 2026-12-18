@@ -56,7 +56,7 @@ from .utils import (
     rocm_only,
     skip_if_sm100_or_better,
     skip_if_triton_cannot_dequant,
-    sm100_or_better_only,
+    sm100_family_only,
     sm75_or_better_only,
     sm80_or_better_only,
     sm90_or_better_only,
@@ -1094,7 +1094,7 @@ def test_decoder_flydsl(
     )
 
 
-@sm100_or_better_only
+@sm100_family_only
 @pytest.mark.parametrize("kv_heads", [1, 2, 16], ids=_kv_heads_label)
 @pytest.mark.parametrize("n_heads", [1, 4, 16])
 @pytest.mark.parametrize("padding, bsz", [(4096, 1), (32, 8), (512, 1024)])
@@ -1353,7 +1353,6 @@ class TestAttnBias:
         pad_count = align_to - (bias.shape[-1] % align_to)
         return torch.nn.functional.pad(bias, [0, pad_count])[:, :, :, : bias.shape[-1]]
 
-    @skip_if_sm100_or_better
     def test_f16_biasf32(self) -> None:
         q, k, v, bias = self.create_tensors(torch.float16)
         fmha.memory_efficient_attention(q, k, v, attn_bias=bias)
@@ -1361,7 +1360,6 @@ class TestAttnBias:
         with pytest.raises((ValueError, RuntimeError)):
             fmha.memory_efficient_attention(q, k, v, attn_bias=bias)
 
-    @skip_if_sm100_or_better
     @disable_on_rocm
     def test_f32_biasf16(self) -> None:
         q, k, v, bias = self.create_tensors(torch.float32)
@@ -1370,7 +1368,6 @@ class TestAttnBias:
         with pytest.raises((ValueError, RuntimeError)):
             fmha.memory_efficient_attention(q, k, v, attn_bias=bias)
 
-    @skip_if_sm100_or_better
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
     def test_wrong_alignment(self, dtype) -> None:
         op = fmha.cutlass.FwOp if torch.version.cuda else fmha.ck.FwOp
