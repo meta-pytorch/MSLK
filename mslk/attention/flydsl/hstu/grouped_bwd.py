@@ -76,11 +76,18 @@ def _row_scale(
     """Per-row output scale as [H, T]."""
     device = seq_offsets.device
     num_groups = max_seq_len_tensor.numel()
-    if attn_scale_tensor is not None and attn_scale_tensor.dim() >= 2:
+    # [G] is one scale per group (also when G equals the token count); [T] and
+    # [T, ...] are one per packed query token.
+    per_group_scale = (
+        attn_scale_tensor is not None
+        and attn_scale_tensor.dim() == 1
+        and attn_scale_tensor.shape[0] == num_groups
+    )
+    if attn_scale_tensor is not None and not per_group_scale:
         if attn_scale_tensor.shape[0] != num_tokens:
             raise ValueError(
-                f"a per-token attn_scale_tensor has one row per token "
-                f"({num_tokens}), got {attn_scale_tensor.shape[0]}"
+                f"attn_scale_tensor must have one entry per group ({num_groups}) "
+                f"or per query token ({num_tokens}), got {attn_scale_tensor.shape[0]}"
             )
         per_token = attn_scale_tensor.reshape(num_tokens, -1)[:, 0].to(torch.float32)
     else:
@@ -92,11 +99,6 @@ def _row_scale(
         if attn_scale_tensor is None:
             per_group = 1.0 / max_seq_len_tensor.to(torch.float32)
         else:
-            if attn_scale_tensor.shape[0] != num_groups:
-                raise ValueError(
-                    f"a 1-D attn_scale_tensor has one scale per group "
-                    f"({num_groups}), got {attn_scale_tensor.shape[0]}"
-                )
             per_group = attn_scale_tensor.to(torch.float32)
         per_token = per_group[token_group]
     return per_token.expand(num_heads, num_tokens).contiguous().view(-1, 1)

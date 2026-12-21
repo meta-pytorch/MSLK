@@ -129,7 +129,7 @@ def test_mask_types(mask):
     _check(inputs)
 
 
-@pytest.mark.parametrize("mode", ["inv_n", "group", "token"])
+@pytest.mark.parametrize("mode", ["inv_n", "group", "token", "token_1d"])
 def test_scale_modes(mode):
     inputs = make_grouped_inputs(
         2, [180, 120, 60], 2, 128, 128, 0.6, device=_CUDA, seed=3
@@ -139,6 +139,7 @@ def test_scale_modes(mode):
         "inv_n": None,
         "group": torch.tensor([0.5, 2.0, 1.5], device=_CUDA),
         "token": torch.rand(T, 1, device=_CUDA) + 0.5,
+        "token_1d": torch.rand(T, device=_CUDA) + 0.5,
     }[mode]
     _check(inputs, scale)
 
