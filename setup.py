@@ -118,12 +118,15 @@ def _default_build_parallel_jobs() -> int:
     return max(1, min(jobs, _BUILD_MAX_PARALLEL_JOBS))
 
 
-def _build_parallel_level() -> str:
+def _build_parallel_level(jobs: Optional[int] = None) -> str:
     """Resolve CMAKE_BUILD_PARALLEL_LEVEL honoring explicit overrides first.
 
-    Precedence: CMAKE_BUILD_PARALLEL_LEVEL > MAX_JOBS (PyTorch convention) >
-    BUILD_PARALLELISM (MSLK CI scripts) > memory-aware default.
+    Precedence: `setup.py -j N` > CMAKE_BUILD_PARALLEL_LEVEL > MAX_JOBS
+    (PyTorch convention) > BUILD_PARALLELISM (MSLK CI scripts) > memory-aware
+    default.
     """
+    if jobs is not None:
+        return str(jobs)
     for var in ("CMAKE_BUILD_PARALLEL_LEVEL", "MAX_JOBS", "BUILD_PARALLELISM"):
         val = os.environ.get(var, "").strip()
         if val:
@@ -196,6 +199,13 @@ class MSLKBuild:
             "--build_fb_code",
             action="store_true",
             help="Build FB-only operators.",
+        )
+        parser.add_argument(
+            "-j",
+            dest="jobs",
+            type=int,
+            default=None,
+            help="Number of parallel build jobs (sets CMAKE_BUILD_PARALLEL_LEVEL).",
         )
         parser.add_argument(
             "--cxxprefix",
@@ -382,7 +392,7 @@ class MSLKBuild:
             return f"-D_GLIBCXX_USE_CXX11_ABI={value}"
 
         torch_root = os.path.dirname(torch.__file__)
-        os.environ["CMAKE_BUILD_PARALLEL_LEVEL"] = _build_parallel_level()
+        os.environ["CMAKE_BUILD_PARALLEL_LEVEL"] = _build_parallel_level(self.args.jobs)
         print(
             "[SETUP.PY] CMAKE_BUILD_PARALLEL_LEVEL="
             f"{os.environ['CMAKE_BUILD_PARALLEL_LEVEL']}"
@@ -717,8 +727,13 @@ def main(argv: List[str]) -> None:
     else:
         # Handle command line args before passing to main setup() method.
         build = MSLKBuild.from_args(argv)
-        # Repair command line args for setup() method.
-        sys.argv = [sys.argv[0]] + build.other_args
+        # Repair command line args for setup() method. The -D arguments go to
+        # CMake through `cmake_args` (see MSLKBuild.cmake_args), so leave them
+        # out: since scikit-build 1.0, setup() no longer removes them from
+        # sys.argv, and setuptools rejects them ("option -D not recognized").
+        sys.argv = [sys.argv[0]] + [
+            arg for arg in build.other_args if not arg.startswith("-D")
+        ]
 
         # Skip the build step if running under Nova non-prebuild step
         if build.nova_non_prebuild_step():

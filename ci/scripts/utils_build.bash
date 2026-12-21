@@ -352,7 +352,7 @@ install_build_tools () {
     openblas \
     patchelf \
     rhash \
-    scikit-build \
+    'scikit-build>=1' \
     tbb \
     wheel \
     xz \
@@ -402,12 +402,12 @@ install_build_tools () {
 print_library_infos () {
   # shellcheck disable=SC2035,SC2061,SC2062,SC2155,SC2178
   readarray -t built_so_files < <(
-    find . -name "*.so" | grep '\.cmake-build/' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+    find . -name "*.so" -path "*/_skbuild/*" -not -path "*/cmake-install/*" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
   )
 
   # Check if array is empty
   if [ ${#built_so_files[@]} -eq 0 ]; then
-    echo "[BUILD] No .so files found in cmake-build/, looking at . instead ..."
+    echo "[BUILD] No .so files found in the CMake build tree, looking at . instead ..."
     readarray -t built_so_files < <(
       find . -name "*.so" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
     )
