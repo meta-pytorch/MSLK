@@ -447,6 +447,21 @@ def test_through_the_op(softmax):
             assert_hstu_close(out, ref, "silu")
 
 
+def test_partial_softmax_heads_use_the_reference():
+    """The kernel runs all-SiLU or all-softmax heads; a mix is declined and the
+    op serves it with the reference."""
+    import mslk.attention.hstu as hstu
+
+    inputs = _inputs(3, 96, heads=4, seed=21)
+    with pytest.raises(NotImplementedError, match="num_softmax_heads"):
+        _run(inputs, num_softmax_heads=2)
+    args = _op_args(inputs, max_attn_len=16, num_softmax_heads=2)
+    ref, ref_lse = ragged_hstu_attention_ref(**args)
+    out, lse = hstu.ragged_hstu_attention_fwd(**args)
+    torch.testing.assert_close(out, ref)
+    torch.testing.assert_close(lse, ref_lse)
+
+
 def test_cuda_graph_capture():
     """After a warm-up call, the forward captures and replays in a CUDA
     graph: no host synchronization and no allocation the graph cannot own."""
@@ -509,8 +524,8 @@ def test_rejects_bad_arguments():
     # Per-token scale of the wrong length (the reference raises too).
     with pytest.raises(ValueError, match="attn_scale"):
         hstu_ragged_fwd(**{**call, "attn_scale": torch.ones(1, device=_CUDA)})
-    # Mixed softmax and SiLU heads are not supported.
-    with pytest.raises(ValueError, match="num_softmax_heads"):
+    # Mixed softmax and SiLU heads are declined (the op then uses the reference).
+    with pytest.raises(NotImplementedError, match="num_softmax_heads"):
         hstu_ragged_fwd(**{**call, "num_softmax_heads": 1})
 
 

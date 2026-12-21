@@ -1487,9 +1487,9 @@ def hstu_ragged_fwd(
     hidden_dim = v.shape[2]
     arch = _arch()
     if num_softmax_heads not in (0, num_heads):
-        raise ValueError(
-            f"num_softmax_heads must be 0 (SiLU) or H={num_heads} (softmax), "
-            f"got {num_softmax_heads}"
+        raise NotImplementedError(
+            "FlyDSL ragged HSTU forward: num_softmax_heads must be 0 (SiLU) or "
+            f"H={num_heads} (softmax), got {num_softmax_heads}"
         )
     softmax = num_softmax_heads > 0
     use_pipelined = False
