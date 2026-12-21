@@ -262,6 +262,8 @@ class FwOp(AttentionFwOpBase):
     VARLEN_LSE_PACKED = True
     SUPPORTS_PARTIAL = False
     CUDA_MINIMUM_COMPUTE_CAPABILITY = (10, 0)
+    # The kernels need tcgen05, which consumer Blackwell (sm_120/sm_121) lacks.
+    CUDA_MAXIMUM_COMPUTE_CAPABILITY = (11, 0)
     NAME = "cutlassF-blackwell"
 
     _TEST_K: List[int] = [64, 128]
@@ -374,6 +376,7 @@ class FwOpDecode(AttentionFwOpBase):
     VARLEN_LSE_PACKED = True
     SUPPORTS_PARTIAL = False
     CUDA_MINIMUM_COMPUTE_CAPABILITY = (10, 0)
+    CUDA_MAXIMUM_COMPUTE_CAPABILITY = FwOp.CUDA_MAXIMUM_COMPUTE_CAPABILITY
     NAME = "cutlassF-blackwell-decode"
 
     _TEST_K: List[int] = [64, 128]
@@ -473,6 +476,7 @@ class BwOp(AttentionBwOpBase):
     VARLEN_LSE_PACKED = True
     SUPPORTS_PARTIAL = False
     CUDA_MINIMUM_COMPUTE_CAPABILITY = (10, 0)
+    CUDA_MAXIMUM_COMPUTE_CAPABILITY = FwOp.CUDA_MAXIMUM_COMPUTE_CAPABILITY
     NAME = "cutlassB-blackwell"
 
     @classmethod
