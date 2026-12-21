@@ -204,9 +204,9 @@ class RaggedAiterTest(unittest.TestCase):
                 if routed == hstu_ragged.AITER_FLYDSL:
                     self._check(hstu_ragged.AITER_FLYDSL, head_dim, hidden_dim)
 
-    def test_empty_call_goes_to_mslk(self) -> None:
-        """N == 0 is never tuned; aiter's kernels reject it, so the call
-        goes to MSLK whatever the default backend is."""
+    def test_zero_n_is_rejected(self) -> None:
+        """N must be >= 1 (as in the reference), so N == 0 never reaches the
+        routing."""
         q = torch.empty(0, 2, 64, dtype=torch.bfloat16, device="cuda")
         offsets = torch.zeros(2, dtype=torch.int64, device="cuda")
         inputs = {
@@ -218,11 +218,8 @@ class RaggedAiterTest(unittest.TestCase):
             "seq_offsets": offsets,
             "shared_kv": False,
         }
-        args = self._call_args(inputs)
-        args.pop("q")
-        self.assertEqual(hstu_ragged.FWD_ROUTING.backend_for(q, **args), MSLK)
-        out, _ = hstu.ragged_hstu_attention(**self._call_args(inputs))
-        self.assertEqual(out.shape, (0, 2, 64))
+        with self.assertRaisesRegex(ValueError, "N must be >= 1"):
+            hstu.ragged_hstu_attention(**self._call_args(inputs))
 
 
 class FlydslOffsetsDtypeTest(unittest.TestCase):

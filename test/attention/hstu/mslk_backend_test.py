@@ -196,7 +196,7 @@ class MslkBackendTest(unittest.TestCase):
             3, [24, 16], 2, 16, 16, 0.5, dtype=torch.float32, device=CUDA
         )
         total = base["q"].shape[0]
-        per_token = torch.rand(total, 1, device=CUDA)
+        per_token = torch.rand(total, device=CUDA)
         for shared_kv in (False, True):
             for scale in (None, per_token):
                 with self.subTest(shared_kv=shared_kv, per_token=scale is not None):
@@ -235,7 +235,7 @@ class MslkBackendTest(unittest.TestCase):
                         b["k"],
                         b["v"],
                         num_targets=None,
-                        attn_scale_tensor=None if scale is None else scale[:, 0],
+                        attn_scale_tensor=scale,
                         **rest,
                     )
                     ref_out.backward(dout)
@@ -253,7 +253,7 @@ class MslkBackendTest(unittest.TestCase):
                 torch.randn(0, 2, 64, device=CUDA, requires_grad=True) for _ in "qkv"
             ]
 
-        for N in (0, 64):
+        for N in (1, 64):
             with self.subTest(op="ragged", N=N):
                 q, k, v = leaves()
                 out, _ = hstu.ragged_hstu_attention(
