@@ -89,7 +89,8 @@ def hstu_grouped_fwd(
 
     Sequences of group g must be at most ``max_seq_len_tensor[g]`` tokens (not
     checked). ``attn_scale_tensor``: None for ``1 / max_seq_len_tensor[g]``,
-    ``[G]`` per group, or ``[T, ...]`` per token (first column)."""
+    ``[G]`` per group, or ``[T]`` / ``[T, ...]`` per token (first column); a
+    1-D tensor is per group when its length is ``G``."""
     from mslk.flydsl.jit import run_compiled
 
     if invalid_attn_mask_type not in MASK_TYPES:
@@ -122,19 +123,16 @@ def hstu_grouped_fwd(
     if attn_scale_tensor is None:
         scale_mode = SCALE_INV_N
         attn_scale = torch.empty(1, dtype=torch.float32, device=q.device)
-    elif attn_scale_tensor.dim() == 1:
-        if attn_scale_tensor.shape[0] != num_groups:
-            raise ValueError(
-                f"a 1-D attn_scale_tensor has one scale per group ({num_groups}), "
-                f"got {attn_scale_tensor.shape[0]}"
-            )
+    elif attn_scale_tensor.dim() == 1 and attn_scale_tensor.shape[0] == num_groups:
+        # [G]: one scale per group (also when G equals the token count).
         scale_mode = SCALE_GROUP
         attn_scale = attn_scale_tensor.to(torch.float32).contiguous()
     else:
+        # [T] or [T, ...]: one scale per packed query token.
         if attn_scale_tensor.shape[0] != num_tokens:
             raise ValueError(
-                f"a per-token attn_scale_tensor has one row per token "
-                f"({num_tokens}), got {attn_scale_tensor.shape[0]}"
+                f"attn_scale_tensor must have one entry per group ({num_groups}) "
+                f"or per query token ({num_tokens}), got {attn_scale_tensor.shape[0]}"
             )
         scale_mode = SCALE_TOKEN
         attn_scale = (
