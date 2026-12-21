@@ -56,7 +56,7 @@ from .utils import (
     rocm_only,
     skip_if_sm100_or_better,
     skip_if_triton_cannot_dequant,
-    sm100_or_better_only,
+    sm100_family_only,
     sm75_or_better_only,
     sm80_or_better_only,
     sm90_or_better_only,
@@ -1094,7 +1094,7 @@ def test_decoder_flydsl(
     )
 
 
-@sm100_or_better_only
+@sm100_family_only
 @pytest.mark.parametrize("kv_heads", [1, 2, 16], ids=_kv_heads_label)
 @pytest.mark.parametrize("n_heads", [1, 4, 16])
 @pytest.mark.parametrize("padding, bsz", [(4096, 1), (32, 8), (512, 1024)])
