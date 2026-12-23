@@ -5,10 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 
-def not_implemented(*args, **kwargs):
-    raise NotImplementedError("This function is not implemented.")
-
-
 try:
     from mslk.fb.mslk.attention.flash_attn import flash_attn_func as _flash_attn_func
     from mslk.fb.mslk.attention.flash_attn.interface import (
@@ -27,6 +23,6 @@ except ImportError:
         FlashAttnFunc,
     )
 
-    _flash_attn_decode = not_implemented
+    _flash_attn_decode = None
 
 flash_attn_func = _flash_attn_func
