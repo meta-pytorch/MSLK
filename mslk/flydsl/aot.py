@@ -38,6 +38,9 @@ _AOT_KERNEL_MODULES: List[str] = [
     "mslk.attention.flydsl.decode.pa_decode_dense",
     "mslk.attention.flydsl.decode.pa_decode_reduce",
     "mslk.attention.flydsl.decode.pa_decode_fp8",
+    "mslk.attention.flydsl.hstu.ragged_fwd_aot",
+    "mslk.attention.flydsl.hstu.ragged_bwd_aot",
+    "mslk.attention.flydsl.hstu.cross_fwd_aot",
 ]
 
 _DEFAULT_MAX_WORKERS: int = 64
