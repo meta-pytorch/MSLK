@@ -289,6 +289,13 @@ def cross_hstu_attention_fwd(
     ``[Tkv, H // G, D]`` packed by ``seq_offsets``; ``max_seq_len`` is the maximum
     KV length. ``enable_tma`` is accepted and ignored. Returns ``(out, M)``:
     ``out`` ``[Tq, H, Dv]`` and ``M`` ``[Tq, H]`` float32 (zero for SiLU heads).
+
+    ``max_seq_len`` must be at least every KV sequence's length and
+    ``max_q_len`` at least every query sequence's length, also with
+    ``truncate_method="none"``. Neither is checked (that would need a host
+    sync): on ROCm the aiter backend sizes its work from them, so a smaller
+    ``max_q_len`` gives wrong outputs and a smaller ``max_seq_len`` wrong
+    gradients in the backward.
     """
     return torch.ops.mslk.hstu_cross_fwd(
         max_seq_len,
@@ -331,6 +338,7 @@ def cross_hstu_attention_bwd(
     stride_mm: int = 0,
     truncate_method: str = "none",
     enable_tma: bool = True,
+    Out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """HSTU cross attention backward; returns ``(dq, dk, dv)``.
 
@@ -339,6 +347,15 @@ def cross_hstu_attention_bwd(
 
     With ``shared_kv``, ``dk`` holds dK+dV and ``dv`` is the same tensor as
     ``dk`` (as in the reference): add only one of them to K's gradient.
+
+    ``Delta`` (optional) is the rowsum of ``Out * dout`` over the head dim, fp32
+    ``[T_q, H]``; MSLK's FlyDSL backward uses it when given. ``Out`` (the
+    forward output, optional) is needed by backends that compute ``Delta``
+    from it (aiter, and MSLK's backward when ``Delta`` is not given).
+
+    ``max_seq_len`` and ``max_q_len`` must bound the KV and query sequence
+    lengths, as in :func:`cross_hstu_attention_fwd`; with smaller values the
+    aiter backend leaves parts of the gradients unwritten.
     """
     grads = torch.ops.mslk.hstu_cross_bwd(
         dout,
@@ -361,6 +378,7 @@ def cross_hstu_attention_bwd(
         stride_mm,
         truncate_method,
         enable_tma,
+        Out,
     )
     dq, dk = grads[0], grads[1]
     dv = dk if shared_kv else grads[2]
@@ -391,7 +409,7 @@ def _cross_setup_context(ctx, inputs, output) -> None:
     # With shared_kv, V is k (or None): the backward passes v=None.
     saved_v = None if shared_kv else v
     ctx.save_for_backward(
-        q, k, saved_v, seq_offsets, seq_offsets_q, attn_scale, num_targets, M
+        q, k, saved_v, seq_offsets, seq_offsets_q, attn_scale, num_targets, M, out
     )
     ctx.max_seq_len = max_seq_len
     ctx.alpha = alpha
@@ -405,7 +423,17 @@ def _cross_setup_context(ctx, inputs, output) -> None:
 
 
 def _cross_backward(ctx, grad_out, grad_M):
-    q, k, v, seq_offsets, seq_offsets_q, attn_scale, num_targets, M = ctx.saved_tensors
+    (
+        q,
+        k,
+        v,
+        seq_offsets,
+        seq_offsets_q,
+        attn_scale,
+        num_targets,
+        M,
+        out,
+    ) = ctx.saved_tensors
     dq, dk, dv = cross_hstu_attention_bwd(
         grad_out.contiguous(),
         q,
@@ -427,6 +455,7 @@ def _cross_backward(ctx, grad_out, grad_M):
         M.stride(0),
         ctx.truncate_method,
         ctx.enable_tma,
+        out,
     )
     # With shared_kv, dk holds dK+dV and dv aliases it: V (k itself or None)
     # gets no separate gradient, or K's would be counted twice.
@@ -505,8 +534,8 @@ def grouped_ragged_hstu_attention_fwd(
     packed ``group_q``, ``group_k`` (``[T, H, DimQ]``) and ``group_v``
     (``[T, H, DimV]``); ``seq_offsets`` has ``G * Z + 1`` entries,
     ``group_num_targets`` ``G * Z``, and the per-group settings are ``[G]``
-    integer tensors. ``group_offsets`` contains each group's first token
-    offset and must equal ``seq_offsets[::Z]`` (values are not read in validation).
+    integer tensors. Only the length of ``group_offsets`` is used, so it may be
+    on any device (e.g. CPU sequence-index boundaries ``[0, Z, 2Z, ...]``).
 
     ``attn_scale_tensor`` selects the scale mode: ``None`` uses ``1 /`` the
     group's maximum sequence length; ``[G]`` supplies one scale per group
