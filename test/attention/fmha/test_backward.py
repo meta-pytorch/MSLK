@@ -512,6 +512,8 @@ def test_backward_flydsl_block_diagonal_causal_local_and_unwindowed(head_dim):
         (fmha.flash.FwOp, fmha.flash.BwOp),
         (fmha.flash3.FwOp, fmha.flash3.BwOp),
         (fmha.cutlass.FwOp, fmha.cutlass.BwOp),
+        (fmha.cute_hopper.FwOp, fmha.cute_hopper.BwOp),
+        (fmha.cute_blackwell.FwOp, fmha.cute_blackwell.BwOp),
     ],
     ids=lambda op: op.NAME,
 )
@@ -541,8 +543,18 @@ def test_backward_packed_qkv_grads_share_storage(
         packed_shape, dim = qkv.shape, 3
     qkv.requires_grad_(True)
     query, key, value = unbind(qkv.view(packed_shape), dim)
-    if not op_bw.supports(fmha.Inputs(query, key, value)):
-        pytest.skip("inputs not supported")
+    reasons = [
+        f"{op.NAME}: {reason}"
+        for op in (op_fw, op_bw)
+        for reason in op.not_supported_reasons(fmha.Inputs(query, key, value))
+    ]
+    if reasons:
+        pytest.skip(f"inputs not supported: {reasons}")
+    if compiled and op_fw in (fmha.cute_hopper.FwOp, fmha.cute_blackwell.FwOp):
+        pytest.skip(
+            "Dynamo cannot trace the cute forward: its is_fake_mode() calls "
+            "torch._guards.active_fake_mode, which is skiplisted"
+        )
 
     grads = {}
     for name, x in zip("qkv", (query, key, value)):
