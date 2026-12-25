@@ -16,20 +16,21 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
-from hstu_test_utils import (
-    assert_hstu_close,
-    generate_sparse_seq_len,
-    HEAD_DIMS,
-    make_cross_inputs,
-    make_grouped_inputs,
-    make_ragged_inputs,
-)
 from mslk.attention.hstu._torch_ref import (
     cross_hstu_attention_ref,
     cross_hstu_valid_mask,
     grouped_ragged_hstu_attention_ref,
     ragged_hstu_attention_ref,
     ragged_hstu_valid_mask,
+)
+
+from .hstu_test_utils import (
+    assert_hstu_close,
+    generate_sparse_seq_len,
+    HEAD_DIMS,
+    make_cross_inputs,
+    make_grouped_inputs,
+    make_ragged_inputs,
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -675,6 +676,19 @@ def _grouped_args(**overrides):
     return args
 
 
+def test_grouped_group_offsets_only_length_matters():
+    """group_offsets may be token offsets or sequence-index boundaries, on any
+    device: only its length (G + 1) is used."""
+    args = _grouped_args(
+        q=_rand(13, 2, 4, seed=5), k=_rand(13, 2, 4, seed=6), v=_rand(13, 2, 4, seed=7)
+    )
+    token = grouped_ragged_hstu_attention_ref(**args)
+    sequence_index = grouped_ragged_hstu_attention_ref(
+        **dict(args, group_offsets=torch.tensor([0, 1, 2], dtype=torch.int64))
+    )
+    torch.testing.assert_close(token, sequence_index, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "op,args,match",
     [
@@ -783,7 +797,7 @@ def _grouped_args(**overrides):
         (
             grouped_ragged_hstu_attention_ref,
             _grouped_args(group_offsets=torch.tensor([0, 13])),
-            "group_offsets must equal",
+            r"group_offsets must have shape \[3\]",
         ),
         (
             grouped_ragged_hstu_attention_ref,

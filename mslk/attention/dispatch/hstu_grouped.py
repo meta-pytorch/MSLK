@@ -7,7 +7,11 @@
 """Which backend serves grouped ragged HSTU self-attention
 (``mslk::hstu_grouped_fwd`` and ``mslk::hstu_grouped_bwd``) on ROCm.
 
-- ``mslk``: MSLK's own kernel, the default and the fallback.
+- ``mslk``: the only backend: MSLK's FlyDSL kernels
+  (:mod:`mslk.attention.flydsl.hstu.grouped_fwd`,
+  :mod:`mslk.attention.flydsl.hstu.grouped_bwd`), and the pure-PyTorch
+  reference for inputs they decline (e.g. fp32). aiter's HSTU kernels need the
+  per-group settings on the host and have no ``full_attn_size``.
 
 Routings are called as ``ROUTING(q, **op_arguments_except_q)``: ``q`` comes
 first because :class:`~mslk.aiter.routing.OpRouting` takes the device from the
@@ -24,6 +28,7 @@ from typing import Any, List, Sequence, Tuple
 
 import torch
 from mslk.aiter.routing import MSLK, OpRouting
+from mslk.attention.dispatch._flydsl import runs_flydsl
 
 OP: str = "hstu_grouped"
 KEY_COLUMNS: Tuple[str, ...] = ("H", "D", "DV", "mask", "shared_kv")
@@ -32,15 +37,30 @@ _TABLE = ("mslk.attention.dispatch", "tables/hstu_grouped.csv")
 
 
 def _mslk_fwd(q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-    raise NotImplementedError(
-        "MSLK has no grouped HSTU forward kernel; no backend can serve this call"
-    )
+    if runs_flydsl(q):
+        from mslk.attention.flydsl.hstu.grouped_fwd import hstu_grouped_fwd
+
+        try:
+            return hstu_grouped_fwd(q=q, **kwargs)
+        except NotImplementedError:
+            pass
+    from mslk.attention.hstu import _reference_backend
+
+    return _reference_backend.grouped_fwd(q, **kwargs)
 
 
 def _mslk_bwd(q: torch.Tensor, **kwargs: Any) -> None:
-    raise NotImplementedError(
-        "MSLK has no grouped HSTU backward kernel; no backend can serve this call"
-    )
+    if runs_flydsl(q):
+        from mslk.attention.flydsl.hstu.grouped_bwd import hstu_grouped_bwd
+
+        try:
+            hstu_grouped_bwd(q=q, **kwargs)
+            return
+        except NotImplementedError:
+            pass
+    from mslk.attention.hstu import _reference_backend
+
+    _reference_backend.grouped_bwd(q, **kwargs)
 
 
 def key(

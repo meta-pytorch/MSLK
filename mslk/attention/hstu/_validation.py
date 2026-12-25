@@ -35,7 +35,9 @@ def _check_dtype(t: torch.Tensor, name: str) -> None:
 
 
 def _check_contiguous_last_dim(t: torch.Tensor, name: str) -> None:
-    if t.dim() > 0 and t.shape[-1] > 1 and t.stride(-1) != 1:
+    # An empty tensor has no layout to check: .contiguous() keeps the stride-0
+    # gradient of out.sum() when there are no elements.
+    if t.numel() > 0 and t.shape[-1] > 1 and t.stride(-1) != 1:
         _fail(f"{name} must be contiguous in the last dimension")
 
 
@@ -50,8 +52,9 @@ def _check_index(
     ref: torch.Tensor,
     length: Optional[int] = None,
     min_length: int = 0,
+    any_device: bool = False,
 ) -> None:
-    """A 1-D integer metadata tensor on q's device."""
+    """A 1-D integer metadata tensor, on q's device unless ``any_device``."""
     if t.dtype not in _INDEX_DTYPES:
         _fail(f"{name} must be int32 or int64, got {t.dtype}")
     if t.dim() != 1:
@@ -60,7 +63,8 @@ def _check_index(
         _fail(f"{name} must have length {length}, got {t.shape[0]}")
     if t.shape[0] < min_length:
         _fail(f"{name} must have at least {min_length} entries, got {t.shape[0]}")
-    _check_same_device(t, ref, name)
+    if not any_device:
+        _check_same_device(t, ref, name)
 
 
 def _check_float(t: torch.Tensor, name: str, ref: torch.Tensor) -> None:
@@ -378,6 +382,7 @@ def validate_cross_bwd(
     stride_mm: int,
     truncate_method: str,
     enable_tma: bool,
+    Out: Optional[torch.Tensor] = None,
 ) -> None:
     _check_qkv(q, k, v, self_attention=False)
     value = _cross_v(k, v, shared_kv)
@@ -395,6 +400,8 @@ def validate_cross_bwd(
     if M is not None and max_q_len is None:
         _fail("max_q_len is required when M is supplied to preserve backend routing")
     _check_dout(dout, q, (q.shape[0], q.shape[1], value.shape[2]))
+    if Out is not None:
+        _check_dout(Out, q, dout.shape, "Out")
     if M is not None:
         _check_lse(M, q)
     if Delta is not None:
@@ -424,7 +431,9 @@ def validate_grouped_fwd(
     _check_qkv(q, k, v, self_attention=True)
     if Z < 1:
         _fail(f"Z must be >= 1, got {Z}")
-    _check_index(group_offsets, "group_offsets", q, min_length=2)
+    # Only its length is used, so it may stay on the host (e.g. the CPU group
+    # boundaries callers keep for their own bookkeeping).
+    _check_index(group_offsets, "group_offsets", q, min_length=2, any_device=True)
     G = group_offsets.shape[0] - 1
     _check_index(seq_offsets, "seq_offsets", q, length=G * Z + 1)
     _check_num_targets(num_targets, G * Z, q)
