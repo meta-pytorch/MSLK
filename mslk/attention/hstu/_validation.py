@@ -35,7 +35,9 @@ def _check_dtype(t: torch.Tensor, name: str) -> None:
 
 
 def _check_contiguous_last_dim(t: torch.Tensor, name: str) -> None:
-    if t.dim() > 0 and t.shape[-1] > 1 and t.stride(-1) != 1:
+    # An empty tensor has no layout to check: .contiguous() keeps the stride-0
+    # gradient of out.sum() when there are no elements.
+    if t.numel() > 0 and t.shape[-1] > 1 and t.stride(-1) != 1:
         _fail(f"{name} must be contiguous in the last dimension")
 
 
@@ -378,6 +380,7 @@ def validate_cross_bwd(
     stride_mm: int,
     truncate_method: str,
     enable_tma: bool,
+    Out: Optional[torch.Tensor] = None,
 ) -> None:
     _check_qkv(q, k, v, self_attention=False)
     value = _cross_v(k, v, shared_kv)
@@ -395,6 +398,8 @@ def validate_cross_bwd(
     if M is not None and max_q_len is None:
         _fail("max_q_len is required when M is supplied to preserve backend routing")
     _check_dout(dout, q, (q.shape[0], q.shape[1], value.shape[2]))
+    if Out is not None:
+        _check_dout(Out, q, dout.shape, "Out")
     if M is not None:
         _check_lse(M, q)
     if Delta is not None:

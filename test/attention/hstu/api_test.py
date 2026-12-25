@@ -237,7 +237,7 @@ class SignatureTest(unittest.TestCase):
             "dout, q, k, v, seq_offsets, attn_scale, max_seq_len, alpha, max_q_len, "
             "seq_offsets_q, num_targets, causal, shared_kv, G, num_softmax_heads=0, "
             "M=None, Delta=None, stride_mm=0, truncate_method='none', "
-            "enable_tma=True"
+            "enable_tma=True, Out=None"
         ),
         "grouped_ragged_hstu_attention_fwd": (
             "Z, group_q, group_k, group_v, seq_offsets, group_offsets, "
@@ -366,6 +366,23 @@ class ValidationTest(unittest.TestCase):
         args = _cross_args()
         args["G"] = 0
         self._raises(op, args, "G must be >= 1")
+        args = _cross_args()
+        args["G"] = 3
+        self._raises(op, args, "must divide")
+        args = _cross_args()
+        args["G"] = 2  # K/V still have H heads, not H // G
+        self._raises(op, args, "H // G")
+
+    def test_cross_gqa_kv_heads(self) -> None:
+        """With G > 1, K and V have H // G heads (query head h reads K/V head
+        h // G)."""
+        args = _cross_args(shared_kv=False)
+        args["G"] = 2
+        args["k"] = _t((T, H // 2, D), META)
+        args["v"] = _t((T, H // 2, D), META)
+        out, M = torch.ops.mslk.hstu_cross_fwd(**args)
+        self.assertEqual(out.shape, (TQ, H, D))
+        self.assertEqual(M.shape, (TQ, H))
 
     def test_grouped(self) -> None:
         op = torch.ops.mslk.hstu_grouped_fwd
@@ -750,13 +767,25 @@ class RoutingTest(unittest.TestCase):
                     .read_text()
                 )
                 header = text.splitlines()[0].split(",")
-                self.assertEqual(
-                    header,
-                    [
-                        "gfx",
-                        "cu_num",
-                        *module.KEY_COLUMNS,
-                        module.BUCKET_COLUMN,
-                        "backend",
-                    ],
-                )
+                required = [
+                    "gfx",
+                    "cu_num",
+                    *module.KEY_COLUMNS,
+                    module.BUCKET_COLUMN,
+                    "backend",
+                ]
+                # Tuned tables add columns after "backend".
+                self.assertEqual(header[: len(required)], required)
+                for name in header[len(required) :]:
+                    self.assertTrue(
+                        name in ("us", "err_ratio", "max_abs_err", "tflops", "bw")
+                        or (
+                            name.endswith("_us")
+                            and name[: -len("_us")] in module.BACKENDS
+                        ),
+                        name,
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

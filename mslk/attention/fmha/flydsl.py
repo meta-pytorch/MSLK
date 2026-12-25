@@ -815,6 +815,8 @@ def _uniform_row_pitch_reason(
     D = t.shape[-1]
     if t.stride(-1) != 1:
         return f"{name}'s last dim (head_dim) must be stride-1"
+    if t.ndim == 4 and t.shape[0] > 1 and t.stride(0) != t.shape[1] * t.stride(1):
+        return f"{name}'s batch stride must match its flattened row pitch"
     if allow_broadcast_heads and t.stride(-2) == 0:
         return None
     if t.stride(-2) != D:
