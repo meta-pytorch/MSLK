@@ -22,6 +22,7 @@ from mslk.attention.flydsl.dropout_philox import (
     dropout_random_words,
     load_dropout_key,
 )
+from mslk.attention.flydsl.flash_attn_utils import scf_if_dispatch
 from mslk.attention.flydsl.fmha_bwd_mfma import (
     _ds_read_tr_v4,
     _grad_ds_unscaled,
@@ -119,6 +120,14 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     D_V: int | None = None,
     has_dropout: bool = False,
     wide_addressing: bool = False,
+    hstu=None,
+    hstu_softmax: bool = False,
+    hstu_grouped: bool = False,
+    hstu_sorted: bool = False,
+    hstu_no_dq: bool = False,
+    hstu_direct_dkv: bool = False,
+    hstu_shared_dkv: bool = False,
+    direct_dkv: bool = False,
 ):
     """FUSED dQ + dV + dK in one N-tile-gridded kernel (gfx950/CDNA4 only),
     using the trload pipeline: Q/K/V/dO are loaded once and S/dP/P/dS are
@@ -134,8 +143,9 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
 
     dQ's wave assignment is DECOUPLED from GEMM1/2/3's N-split (GEMM4 warp
     layout 1x4x1): all NUM_WAVES waves cover the SAME m_sub rows and each owns
-    its own D-subtile (GEMM4_DQ_D_SUBS_PER_WAVE contiguous 32-col slices, base =
-    wave*GEMM4_DQ_D_SUBS_PER_WAVE), sweeping the ENTIRE n range (WAVE_N_TILES*32
+    its own D-subtile (GEMM4_DQ_D_SUBS_PER_WAVE 16-col slices of the Q/K width
+    DQ_C, base = wave*GEMM4_DQ_D_SUBS_PER_WAVE), sweeping the ENTIRE n range
+    (WAVE_N_TILES*32
     rows of lds_ds/lds_k, both already block-resident) internally via an extra
     n_sub_iter loop. Every wave therefore produces one COMPLETE,
     already-fully-summed dq_acc and fires its own atomic directly -- no
@@ -193,6 +203,38 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
 
     D_QK = D if D_QK is None else D_QK
     D_V = D if D_V is None else D_V
+    # HSTU SiLU: the per-row output scale arrives in the LSE slot; D_vec is unused.
+    HSTU = hstu is not None
+    HSTU_SILU = HSTU and not hstu_softmax
+    # Grouped: hstu_targets (int32) = [slot -> seq (B if none)] * SLOTS, KV-tile
+    # prefix sums (B + 1), then per seq (targets, window, contextual, full_attn);
+    # SLOTS = ceil(total_m / BLOCK_N) + B.
+    HSTU_GROUPED = HSTU and hstu_grouped
+    # Sorted: hstu_targets = num_targets (B) then sequence ids by decreasing length (B).
+    HSTU_SORTED = HSTU and hstu_sorted and not HSTU_GROUPED
+    HSTU_NO_DQ = HSTU and hstu_no_dq
+    # Direct dK/dV: stored in the input dtype, no zero fill or f32 scratch; every
+    # dK/dV row has exactly one writer.
+    HSTU_DIRECT = HSTU and hstu_direct_dkv
+    HSTU_SHARED = HSTU_DIRECT and hstu_shared_dkv
+    DIRECT_DKV = HSTU_DIRECT or direct_dkv
+    if DIRECT_DKV:
+        assert D_QK % 4 == 0 and D_V % 4 == 0 and not deterministic
+        assert heads_per_kv == 1
+        assert not HSTU_SHARED or D_QK == D_V
+    if HSTU:
+        assert varlen and causal_mode == CAUSAL_NONE and window_left < 0
+        assert not (has_bias or emit_dbias or has_dropout or heads_per_kv != 1)
+        HSTU_MASK = (
+            hstu.mask_type,
+            hstu.has_window,
+            hstu.has_contextual,
+            hstu.has_targets,
+            hstu.has_full_attn,
+        )
+    else:
+        HSTU_MASK = None
+    HSTU_MASK_SKIP = HSTU and not HSTU_MASK[1]
     assert 0 < D_QK <= D and 0 < D_V <= D and D_QK % 2 == 0 and D_V % 2 == 0
     if scale is None:
         scale = 1.0 / _pm.sqrt(D_QK)
@@ -226,7 +268,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     _VMEM_MASK = 0x020
     _LDS_READ_MASK = 0x100
     _LDS_WRITE_MASK = 0x200
-    # Per-query-head dV/dK scope: writes dV/dK per query head (uncompacted [B,N,H,D]) instead
+    # Per-query-head dV/dK scope: writes dV/dK per query head (uncompacted [B,N,H,D])
+    # instead
     # of the GQA-combined [B,N,Hkv,D]. The caller must reduce across the
     # heads_per_kv group to recover the true gradient (see flydsl.py BwOp.apply).
     _use_ck_scope_dvdk = (
@@ -235,15 +278,17 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
 
     # D==128 hardware-transpose paths: KT/dS/Q/dO use ds_read_tr16_b64 with
     # XOR-swizzled LDS layouts. Other D values fall back to scalar gather.
-    _use_kt_tr = gpu_arch.startswith("gfx950") and D == 128
+    _EARLY_STORE = HSTU
+    _TR_DS = (64, 128) if HSTU else (128,)
+    _use_kt_tr = gpu_arch.startswith("gfx950") and D in _TR_DS
     _use_ck_kswz = _use_kt_tr
-    _use_v_swz = gpu_arch.startswith("gfx950") and D == 128
-    _use_ds_tr = gpu_arch.startswith("gfx950") and D == 128
+    _use_v_swz = gpu_arch.startswith("gfx950") and D in _TR_DS
+    _use_ds_tr = gpu_arch.startswith("gfx950") and D in _TR_DS
     _use_ds_writer_wide = _use_ds_tr
     # Hand-emitted ds_write2st64_b64 for CK_N_GROUPS==3 (kn192); no-op at kn128.
     _use_ds_write2_asm = _use_ds_writer_wide
-    # Swizzled lds_q/lds_do for bijective transpose reads (D==128 only).
-    _use_qdo_swz2 = gpu_arch.startswith("gfx950") and D == 128
+    # Swizzled lds_q/lds_do for bijective transpose reads (the _TR_DS dims).
+    _use_qdo_swz2 = gpu_arch.startswith("gfx950") and D in _TR_DS
 
     # GQA atomic dV/dK store when multiple query heads share a KV head.
     _dvdk_atomic = heads_per_kv > 1
@@ -256,6 +301,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     MFMA_K = 16
     MFMA_LK = 8
     K_STEPS = D // MFMA_K
+    # Q/K-side width; must split evenly over 4 waves in 16-col subtiles (96 breaks dQ).
+    DQ_C = min(D, -(-D_QK // 32) * 32 if D_QK <= 64 else -(-D_QK // 64) * 64)
     fm = arith.FastMathFlags.fast
 
     BLOCK_SIZE = 256
@@ -268,6 +315,13 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     # Invariant: M_SUBTILES * M_HALVES == BLOCK_M // 16 (total 16-row M-tiles).
     M_SUBTILES = max(1, BLOCK_M // 32)  # 16->1, 32->1, 64->2
     M_HALVES = (BLOCK_M // 16) if BLOCK_M < 64 else 2  # 16->1, 32->2, 64->2
+    _GEMM2_K32 = HSTU and M_HALVES == 2
+    _SPLIT_EPI = HSTU_SILU and HSTU_NO_DQ and not has_bias and not has_dropout
+    # Not on 64-key tiles with the dQ step: there it costs a wave per SIMD.
+    _STAGE_DKV = (
+        DIRECT_DKV and D_QK % 64 == 0 and D_V % 64 == 0 and (HSTU_NO_DQ or BLOCK_N > 64)
+    )
+    _DKV_SROW = D + 8
     WAVE_N_TILES = BLOCK_N // 32  # 2 (BLOCK_N=64 fixed)
     # K/V block-entry HBM->LDS prologue: each wave covers ceil(N_BANDS_TOTAL/NUM_WAVES)
     # contiguous 32-row bands (band_idx = wave*N_BANDS_PER_WAVE + band_iter, guarded
@@ -294,8 +348,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     # (n = mIter*64 + W*16 + lane%16, mIter in [0,NSPLIT_MITER)) and sweeps the FULL D
     # (NSPLIT_NITER = D//16 d-subtiles of 16). acc index = mIter*NSPLIT_NITER + nIter.
     # NSPLIT_MITER == CK_N_GROUPS (MIterPerWarp for GEMM1); the total per-wave acc count
-    # NSPLIT_MITER*NSPLIT_NITER equals the D-split DV_DK_ACCS_PER_WAVE (invariant), so the
-    # accumulator lists / iter_args threading are unchanged -- only the partition axis and
+    # NSPLIT_MITER*NSPLIT_NITER equals the D-split DV_DK_ACCS_PER_WAVE (invariant), so
+    # the
+    # accumulator lists / iter_args threading are unchanged -- only the partition axis
+    # and
     # the acc index formula differ.
     NSPLIT_MITER = CK_N_GROUPS
     NSPLIT_NITER = D // 16
@@ -305,16 +361,17 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     # has each warp sweep the FULL kN0 range internally, so every wave gets a
     # COMPLETE dq_acc directly with no cross-wave reduction needed. Excess
     # waves idle during the dQ step when NUM_WAVES exceeds the D-subtile count.
-    # GEMM4 16x16x32: Gemm4BlockWarps splits D in 16-col subtiles (NWarp=4 at D=64).
-    GEMM4_D_TOTAL_SUBS = D // 16
+    # GEMM4 16x16x32: Gemm4BlockWarps splits the Q/K width DQ_C in 16-col
+    # subtiles (NWarp=4 at DQ_C=64).
+    GEMM4_D_TOTAL_SUBS = DQ_C // 16
     GEMM4_DQ_D_SUBS_PER_WAVE = -(-GEMM4_D_TOTAL_SUBS // NUM_WAVES)
     # GEMM4 dS-transpose residency: the dS A-operand transpose slice is read
     # ONCE per n_sub_iter step and reused against EVERY D-subtile a warp owns
     # (zero LDS cost). This hoists the dS-transpose read OUTSIDE the d_iter
     # loop (caching all WAVE_N_TILES slices once, same pattern as
     # kt_gemm4_regs's residency cache) instead of re-reading the identical LDS
-    # data once per d_iter. D > 64 only: GEMM4_DQ_D_SUBS_PER_WAVE==1 at D<=64
-    # under 4 waves, so there is no redundancy to eliminate there.
+    # data once per d_iter. DQ_C > 64 only: GEMM4_DQ_D_SUBS_PER_WAVE==1 at
+    # DQ_C<=64 under 4 waves, so there is no redundancy to eliminate there.
     _use_ds4_residency = GEMM4_DQ_D_SUBS_PER_WAVE > 1
 
     LDS_MPAD = BLOCK_M + 8
@@ -336,6 +393,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
     # the plain K read is transposed on the fly via ds_read_tr16_b64.
     LDS_K_STRIDE = (D + 8) if use_trload else D
     LDS_K_ELEMS = BLOCK_N * LDS_K_STRIDE
+    _STAGE_DKV = _STAGE_DKV and LDS_K_ELEMS >= NUM_WAVES * 16 * _DKV_SROW
     LDS_V_STRIDE = LDS_K_STRIDE
     LDS_V_ELEMS = BLOCK_N * LDS_V_STRIDE
     LDS_LSE_ELEMS = BLOCK_M
@@ -413,6 +471,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         Dropout: fx.Tensor,
         dropout_threshold: fx.Int32,
         dropout_rp: fx.Float32,
+        hstu_targets: fx.Tensor,
+        hstu_max_attn_len: fx.Int32,
+        hstu_contextual_seq_len: fx.Int32,
+        hstu_full_attn_size: fx.Int32,
     ):
         bid = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -460,6 +522,70 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         head_idx = bh_idx % n_heads_idx
         kv_head_idx = head_idx // fx.Index(heads_per_kv)
 
+        hstu_slot_valid = None
+
+        def _hstu_xcd_order(total):
+            # Contiguous share per XCD (bid % 8) so tiles reading the same Q/dO share
+            # L2.
+            per_xcd = (total + fx.Index(7)) // fx.Index(8)
+            order = (bid_idx % fx.Index(8)) * per_xcd + bid_idx // fx.Index(8)
+            in_range = order < total
+            return in_range.select(order, fx.Index(0)), in_range
+
+        if const_expr(HSTU and not HSTU_GROUPED and not HSTU_SORTED):
+            hstu_n_tiles = (seq_N_idx + fx.Index(BLOCK_N - 1)) // fx.Index(BLOCK_N)
+            hstu_order, hstu_slot_valid = _hstu_xcd_order(num_bh_idx * hstu_n_tiles)
+            n_tile = hstu_order % hstu_n_tiles
+            bh_idx = hstu_order // hstu_n_tiles
+            batch_idx = bh_idx // n_heads_idx
+            head_idx = bh_idx % n_heads_idx
+            kv_head_idx = head_idx
+        if const_expr(HSTU_SORTED):
+            from mslk.flydsl import buffer_ops as _srt_bops
+
+            hstu_n_tiles = (seq_N_idx + fx.Index(BLOCK_N - 1)) // fx.Index(BLOCK_N)
+            per_seq = n_heads_idx * hstu_n_tiles
+            local = bid_idx // fx.Index(8)
+            rank = (local // per_seq) * fx.Index(8) + bid_idx % fx.Index(8)
+            rem = local % per_seq
+            hstu_slot_valid = rank < fx.Index(batch_size)
+            rank = hstu_slot_valid.select(rank, fx.Index(0))
+            batch_idx = fx.Index(
+                _srt_bops.buffer_load(
+                    _srt_bops.create_buffer_resource(hstu_targets),
+                    fx.Index(batch_size) + rank,
+                    vec_width=1,
+                    dtype=fx.Int32,
+                )
+            )
+            head_idx = rem // hstu_n_tiles
+            n_tile = rem % hstu_n_tiles
+            kv_head_idx = head_idx
+        if const_expr(HSTU_GROUPED):
+            from mslk.flydsl import buffer_ops as _grp_bops
+
+            hstu_meta_rsrc = _grp_bops.create_buffer_resource(hstu_targets)
+
+            def _hstu_meta(idx):
+                return fx.Index(
+                    _grp_bops.buffer_load(
+                        hstu_meta_rsrc, fx.Index(idx), vec_width=1, dtype=fx.Int32
+                    )
+                )
+
+            hstu_slots = (total_m_idx + fx.Index(BLOCK_N - 1)) // fx.Index(
+                BLOCK_N
+            ) + fx.Index(batch_size)
+            hstu_order, hstu_in_range = _hstu_xcd_order(hstu_slots * n_heads_idx)
+            head_idx = hstu_order // hstu_slots
+            kv_head_idx = head_idx
+            hstu_slot = hstu_order % hstu_slots
+            hstu_seq = _hstu_meta(hstu_slot)
+            hstu_slot_valid = hstu_in_range & (hstu_seq < fx.Index(batch_size))
+            batch_idx = hstu_slot_valid.select(hstu_seq, fx.Index(0))
+            n_tile = hstu_slot - _hstu_meta(hstu_slots + batch_idx)
+            n_tile = hstu_slot_valid.select(n_tile, fx.Index(0))
+
         n_start = n_tile * BLOCK_N
 
         # varlen: q_start/k_start (packed-row-offset bases) and this_seqlen_q/
@@ -488,6 +614,78 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             k_start = batch_idx * seq_N_idx
             this_seqlen_q = seq_M_idx
             this_seqlen_k = seq_N_idx
+
+        if const_expr(HSTU):
+            # Surplus blocks / tile slots run as an empty sequence.
+            this_seqlen_q = hstu_slot_valid.select(this_seqlen_q, fx.Index(0))
+            this_seqlen_k = hstu_slot_valid.select(this_seqlen_k, fx.Index(0))
+
+        hstu_sm = None
+        if const_expr(HSTU):
+            from mslk.attention.flydsl.hstu.common import (
+                device_ops as _hstu_ops,
+                MaskSpec as _HstuSpec,
+                seq_mask as _hstu_seq_mask,
+            )
+
+            hstu_num_target = fx.Int32(0)
+            hstu_window = hstu_max_attn_len
+            hstu_context = hstu_contextual_seq_len
+            hstu_full = hstu_full_attn_size
+            if const_expr(HSTU_GROUPED):
+                settings = (
+                    hstu_slots
+                    + fx.Index(batch_size)
+                    + fx.Index(1)
+                    + batch_idx * fx.Index(4)
+                )
+                hstu_num_target = fx.Int32(_hstu_meta(settings))
+                hstu_window = fx.Int32(_hstu_meta(settings + fx.Index(1)))
+                hstu_context = fx.Int32(_hstu_meta(settings + fx.Index(2)))
+                hstu_full = fx.Int32(_hstu_meta(settings + fx.Index(3)))
+            elif const_expr(HSTU_MASK[3]):
+                hstu_targets_rsrc = _seq_bops.create_buffer_resource(hstu_targets)
+                hstu_num_target = fx.Int32(
+                    _seq_bops.buffer_load(
+                        hstu_targets_rsrc,
+                        fx.Index(batch_idx),
+                        vec_width=1,
+                        dtype=fx.Int32,
+                    )
+                )
+            hstu_sm = _hstu_seq_mask(
+                _HstuSpec(*HSTU_MASK),
+                _hstu_ops(),
+                fx.Int32(this_seqlen_q),
+                num_targets=hstu_num_target,
+                max_attn_len=hstu_window,
+                contextual_seq_len=hstu_context,
+                full_attn_size=hstu_full,
+            )
+
+        def _hstu_visible(m_row_abs, n_row_abs):
+            m_i = fx.Int32(m_row_abs)
+            n_i = fx.Int32(n_row_abs)
+            return hstu_sm.visible(m_i, n_i, hstu_sm.to_id(m_i), hstu_sm.to_id(n_i))
+
+        def _hstu_p_grad(s_val, row_scale, valid):
+            """
+            P = silu(scale * S) * row_scale and dS factor row_scale * silu'(scale * S).
+            """
+            x = s_val * fx.Float32(scale)
+            e = fx.exp2(x * fx.Float32(-_LOG2E), fastmath="afn")
+            sig = fx.Float32(
+                fx.rocdl.rcp(fx.Float32.ir_type, (fx.Float32(1.0) + e).ir_value())
+            )
+            # silu'(x) = xs (1 - sig) + sig, xs = x sig; sig last so large |x| keeps it.
+            xs = x * sig
+            p_val = valid.select(xs * row_scale, fx.Float32(0.0))
+            u = (
+                fx.Float32(fx.math.fma((-xs).ir_value(), sig.ir_value(), xs.ir_value()))
+                + sig
+            )
+            g = row_scale * u
+            return p_val, g
 
         wave = fx.Index(tid // WARP_SIZE)
         lane = fx.Index(tid % WARP_SIZE)
@@ -547,12 +745,14 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # per-block query head. K/V (_kv_row) stay indexed by kv_head_idx, derived
         # from head_idx // heads_per_kv.
         #
-        # wide_addressing (chosen by the host for tensors of 2 GiB or more): the
+        # wide_addressing (chosen by the host for tensors of 2 GiB or more) and
+        # HSTU (packed tensors routinely pass 2^31 bytes), and the direct dK/dV
+        # store (its descriptors cover only this sequence's key rows): the
         # buffer descriptors of Q/dO/dQ and K/V/dK/dV are rebased to this CTA's
         # sequence (64-bit base, see the *_rsrc setup below), so the row helpers
         # return rows RELATIVE to q_start/k_start and only in-sequence offsets are
         # 32-bit. Otherwise rows are global, from each tensor's start.
-        if const_expr(wide_addressing):
+        if const_expr(wide_addressing or HSTU or DIRECT_DKV):
             q_row0 = k_row0 = fx.Index(0)
         else:
             q_row0, k_row0 = q_start, k_start
@@ -628,7 +828,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             big = nbytes > fx.Index(0xFFFFFFFF)
             return big.select(fx.Index(0xFFFFFFFF), nbytes)
 
-        if const_expr(wide_addressing):
+        if const_expr(wide_addressing or HSTU or DIRECT_DKV):
             # Rows in the whole Q-side / K-side tensors (B collapses to 1 under varlen).
             if const_expr(varlen):
                 q_rows_total = total_m_idx
@@ -783,7 +983,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 fx.Int32,
             ).ir_value()
 
-        if const_expr(wide_addressing):
+        if const_expr(wide_addressing or HSTU or DIRECT_DKV):
             dq_bytes_left = _bytes_left(q_rows_left, n_heads_idx * fx.Index(D * 4))
             dkv_bytes_left = _bytes_left(k_rows_left, _dkv_out_heads * fx.Index(D * 4))
             dq_rsrc = _make_raw_f32_rsrc(
@@ -801,7 +1001,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                     num_records_bytes=dq_bytes_left,
                 )
             # dV/dK's final store is an atomic-add whenever multiple blocks contribute a
-            # partial sum for the same KV-head N-tile: GQA (heads_per_kv>1, per-query-
+            # partial sum for the same KV-head N-tile: GQA (heads_per_kv>1,
+            # per-query-
             # head
             # grid). MHA keeps the plain deterministic store.
             if const_expr(_dvdk_atomic):
@@ -819,7 +1020,20 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             # ptr<8> ordinary buffer_store descriptor (buffer_ops.buffer_store),
             # distinct
             # from the raw <4xi32> atomic rsrc built above for the GQA-combine path.
-            if const_expr(not (_dvdk_atomic and not _use_ck_scope_dvdk)):
+            if const_expr(DIRECT_DKV):
+
+                def _kv_out_rsrc(tensor, dim):
+                    row_bytes = _dkv_out_heads * fx.Index(dim * _ELEM_BYTES)
+                    return _bops.create_buffer_resource(
+                        tensor,
+                        max_size=False,
+                        num_records_bytes=_bytes_left(k_rows_left, row_bytes),
+                        base_byte_offset=k_start * row_bytes,
+                    )
+
+                dk_store_rsrc = _kv_out_rsrc(dK, D_QK)
+                dv_store_rsrc = _kv_out_rsrc(dV, D_V)
+            elif const_expr(not (_dvdk_atomic and not _use_ck_scope_dvdk)):
                 dv_store_rsrc = _bops.create_buffer_resource(
                     dV, base_byte_offset=dkv_seq_bytes, num_records_bytes=dkv_bytes_left
                 )
@@ -868,7 +1082,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             return fx.memref_load(r, 0)
 
         def _store_f32_vec4(rsrc, flat_col_base, vals):
-            # One v4f32 buffer_store covering 4 contiguous elements (flat_col_base..+3) instead of 4
+            # One v4f32 buffer_store covering 4 contiguous elements (flat_col_base..+3)
+            # instead of 4
             # scalar stores. Caller guarantees all 4 are in-bounds
             # (the group-level d_ok/n_ok check already covers r=0..3 uniformly).
             v = Vec.from_elements(vals, fx.Float32)
@@ -944,6 +1159,19 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 v4f32_type, [b_pack, a_pack, c_acc, 0, 0, 0]
             )
 
+        def _cat_k16(lo, hi):
+            return Vec(lo).shuffle(Vec(hi), list(range(8))).ir_value()
+
+        def mfma_gemm32_tc(a_pack, b_pack, c_acc):
+            """mfma_gemm16_tc at K=32 (same TransposeC operand order)."""
+            if const_expr(dtype_str == "bf16"):
+                return rocdl.mfma_f32_16x16x32_bf16(
+                    v4f32_type, [b_pack, a_pack, c_acc, 0, 0, 0]
+                )
+            return rocdl.mfma_f32_16x16x32_f16(
+                v4f32_type, [b_pack, a_pack, c_acc, 0, 0, 0]
+            )
+
         def _pack_qdo_ck_k32(m_sub, m_half, k_iter, buf_elems, lds_arr, stride):
             # Q/dO A-operand pack: m=lane%16+m_half*16; d=(lane//16)*8+e. The MFMA_LK
             # contiguous d elements are contiguous in LDS, so read them as ONE wide
@@ -1000,8 +1228,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                     k_vec = _load_global_vec_cv(k_rsrc, kv_row_g_pre, col_off, D_QK)
                     if const_expr(_use_ck_kswz):
                         # KPack-split + XOR write layout (0-residual both tiles):
-                        #   off = (d//64)*(BLOCK_N*64) + n*64 + ((d%64)//8 ^ (n&7))*8 + (d%64)%8
-                        # v8 store covers one 8-elem block, contiguous under the swizzle.
+                        # off = (d//64)*(BLOCK_N*64) + n*64 + ((d%64)//8 ^ (n&7))*8 +
+                        # (d%64)%8
+                        # v8 store covers one 8-elem block, contiguous under the
+                        # swizzle.
                         # Bijective with the reads (_ck_k_swz_off). Same formula below.
                         n_w = n_local_k_row_band
                         d_hi = col_off // fx.Index(64)
@@ -1020,7 +1250,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                         )
                     v_vec = _load_global_vec_cv(v_rsrc, kv_row_g_pre, col_off, D_V)
                     if const_expr(_use_v_swz):
-                        # Swizzled lds_v write -- same XOR formula as K's swizzled write.
+                        # Swizzled lds_v write -- same XOR formula as K's swizzled
+                        # write.
                         n_vw = n_local_k_row_band
                         d_vhi = col_off // fx.Index(64)
                         d_vin = col_off % fx.Index(64)
@@ -1128,7 +1359,9 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         def _ds_write2st64_b64_asm(
             lds_elem_idx, lds_byte_base, data0_i32x2, data1_i32x2, offset1
         ):
-            """Hand-emit `ds_write2st64_b64 vaddr, vdata0, vdata1 offset0:0 offset1:{offset1}`.
+            """Hand-emit `ds_write2st64_b64`.
+
+            Operands: `vaddr, vdata0, vdata1 offset0:0 offset1:{offset1}`.
 
             Fuses two adjacent-n_grp wide dS stores into ONE machine instruction,
             bypassing the compiler's non-firing automatic `ds_write2` combine -- mirrors
@@ -1209,6 +1442,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                     _pack_kv_ck_k32(
                         k_iter, lds_k, LDS_K_STRIDE, kv_row_base, swz=_use_ck_kswz
                     )
+                    if k_iter < DQ_C // 32
+                    else None
                 )
                 v_regs_ck.append(
                     _pack_kv_ck_k32(
@@ -1219,7 +1454,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # KT residency for GEMM4 dQ: preload the K^T B-operand packs once (indexed
         # [d_iter*WAVE_N_TILES + n_sub_iter]) so the dQ loop no longer re-reads lds_k.
         kt_gemm4_regs = []
-        for d_iter in range_constexpr(GEMM4_DQ_D_SUBS_PER_WAVE):
+        for d_iter in range_constexpr(0 if HSTU_NO_DQ else GEMM4_DQ_D_SUBS_PER_WAVE):
             wave_d_sub_16_raw = wave * GEMM4_DQ_D_SUBS_PER_WAVE + d_iter
             d_in_range_g4r = wave_d_sub_16_raw < fx.Index(GEMM4_D_TOTAL_SUBS)
             wave_d_sub_16_r = d_in_range_g4r.select(wave_d_sub_16_raw, fx.Index(0))
@@ -1309,10 +1544,21 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         ROWS_PER_WAVE_LD = BLOCK_M // NUM_WAVES
         N_ITEMS_LD = ROWS_PER_WAVE_LD * VEC_COLS
         ITEMS_PER_LANE = N_ITEMS_LD // WARP_SIZE
+        # Fewer items than lanes: extra lanes duplicate an item (same value, same
+        # address).
+        _ITEM_WRAP = 0 < N_ITEMS_LD < WARP_SIZE
+        if _ITEM_WRAP:
+            ITEMS_PER_LANE = 1
+
+        def _ld_item(it):
+            item = lane + fx.Index(it * WARP_SIZE)
+            if const_expr(_ITEM_WRAP):
+                item = lane % fx.Index(N_ITEMS_LD)
+            return item
 
         def _load_qdo_item(head_idx_p, m_tile_idx, it):
             m_start_p = m_tile_idx * BLOCK_M
-            item = lane + fx.Index(it * WARP_SIZE)
+            item = _ld_item(it)
             row_off_i = item // fx.Index(VEC_COLS)
             cv_i = item % fx.Index(VEC_COLS)
             row_in_tile = wave * ROWS_PER_WAVE_LD + row_off_i
@@ -1361,7 +1607,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
 
         def _store_qdo_regs_to_lds(regs_q, regs_do, buf_elem_off):
             for it in range_constexpr(ITEMS_PER_LANE):
-                item = lane + fx.Index(it * WARP_SIZE)
+                item = _ld_item(it)
                 row_off_i = item // fx.Index(VEC_COLS)
                 cv_i = item % fx.Index(VEC_COLS)
                 row_in_tile = wave * ROWS_PER_WAVE_LD + row_off_i
@@ -1401,6 +1647,33 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             m_tile_start = m_tile_start_full
             m_tile_end = n_M_tiles_idx
 
+            # Logical loop index drives buffer parity / handoff; _phys maps it to the
+            # tile.
+            def _phys(m_tile_logical):
+                return m_tile_logical
+
+            if const_expr(HSTU):
+                q_pre, q_lo, q_hi, q_tail, q_end = hstu_sm.q_tiles(
+                    fx.Int32(n_tile * BLOCK_N), BLOCK_N, BLOCK_M
+                )
+                q_main_n = q_hi - q_lo
+                m_tile_start = fx.Index(0)
+                m_tile_end = fx.Index(q_pre + q_main_n + (q_end - q_tail))
+
+                def _phys(m_tile_logical):  # noqa: F811
+                    t = fx.Int32(m_tile_logical)
+                    in_main = t - q_pre  # noqa: B023
+                    in_tail = in_main - q_main_n  # noqa: B023
+                    return fx.Index(
+                        (t < q_pre).select(  # noqa: B023
+                            t,
+                            (in_main < q_main_n).select(  # noqa: B023
+                                q_lo + in_main,  # noqa: B023
+                                q_tail + in_tail,  # noqa: B023
+                            ),
+                        )
+                    )
+
             # Prologue: prefetch tile m_tile_start's Q/dO for this block's query head.
             # NOTE: if m_tile_start == m_tile_end (empty range, causal with the whole
             # M range masked out), this prefetch reads a tile that is never consumed
@@ -1408,13 +1681,13 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             # tolerance as the existing last-M-tile prefetch, clamped in-bounds by
             # _load_qdo_item).
             prologue_buf = (m_tile_start & fx.Index(1)) * fx.Index(LDS_Q_ELEMS)
-            prologue_q, prologue_do = _load_qdo_regs(head_idx, m_tile_start)
+            prologue_q, prologue_do = _load_qdo_regs(head_idx, _phys(m_tile_start))
             _store_qdo_regs_to_lds(prologue_q, prologue_do, prologue_buf)
             # Same prologue treatment as Q/dO: seed the start tile's LSE/D
             # into its double-buffer slot before the hot loop begins, so
             # the first tile's epiB barrier also waits on data with lead
             # time instead of a load issued moments earlier.
-            prologue_lse, prologue_dm = _load_lse_item(head_idx, m_tile_start)
+            prologue_lse, prologue_dm = _load_lse_item(head_idx, _phys(m_tile_start))
             prologue_lse_buf = (m_tile_start & fx.Index(1)) * fx.Index(LDS_LSE_ELEMS)
             _store_lse_regs_to_lds(prologue_lse, prologue_dm, prologue_lse_buf)
             entry_state = list(loop_results[0 : 2 * DV_DK_ACCS_PER_WAVE + 1])
@@ -1469,7 +1742,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                         return cond & active
                     return cond
 
-                m_start = m_tile * BLOCK_M
+                m_start = _phys(m_tile) * BLOCK_M
                 cur_buf_elems = (m_tile & fx.Index(1)) * fx.Index(LDS_Q_ELEMS)
                 cur_lse_buf = (m_tile & fx.Index(1)) * fx.Index(LDS_LSE_ELEMS)
 
@@ -1512,6 +1785,16 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 next_dm = None
                 _lse_issued = False
 
+                def _store_next_tile():
+                    nxt_buf_elems = (
+                        (m_tile + fx.Index(1)) & fx.Index(1)  # noqa: B023
+                    ) * fx.Index(LDS_Q_ELEMS)
+                    _store_qdo_regs_to_lds(next_q, next_do, nxt_buf_elems)
+                    nxt_lse_buf = (
+                        (m_tile + fx.Index(1)) & fx.Index(1)  # noqa: B023
+                    ) * fx.Index(LDS_LSE_ELEMS)
+                    _store_lse_regs_to_lds(next_lse, next_dm, nxt_lse_buf)
+
                 log2e_scale_cst = fx.Float32(_LOG2E * scale)
                 log2e_cst = fx.Float32(_LOG2E)
                 scale_cst = fx.Float32(scale)
@@ -1521,7 +1804,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                         # s_accs/dp_accs indexed [n_grp*M_HALVES + m_half]: NIterPerWarp
                         # gives CK_N_GROUPS n-groups (each = NUM_WAVES*16 cols), so
                         # BLOCK_N=128 fills all of S/dP, not just wave*16 in [0,64).
-                        # M_HALVES 16-row MFMA-M tiles per m_sub (1 at kM0=16, 2 at kM0=32).
+                        # M_HALVES 16-row MFMA-M tiles per m_sub (1 at kM0=16, 2 at
+                        # kM0=32).
                         s_accs = [
                             Vec.filled(4, 0.0, fx.Float32)
                             for _ in range(M_HALVES * CK_N_GROUPS)
@@ -1536,13 +1820,14 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                         # backend keep them in flight under a relaxed lgkmcnt and run
                         # the MFMAs below straight from registers, instead of draining
                         # LDS (lgkmcnt(0)) between every 1-2 MFMAs (the 7% MfmaUtil
-                        # stall root cause). K/V B-operands are already register-resident.
+                        # stall root cause). K/V B-operands are already
+                        # register-resident.
                         # do_pack is NOT hoisted here -- dP is computed by
                         # _do_gemm1_dp_only() below instead, called later (after the
                         # epilogue's P-only pass), which hoists its own do_pack reads
                         # at that later point.
                         q_packs = [[None] * M_HALVES for _ in range_constexpr(D // 32)]
-                        for k_iter in range_constexpr(D // 32):
+                        for k_iter in range_constexpr(DQ_C // 32):
                             for m_half in range_constexpr(M_HALVES):
                                 q_packs[k_iter][m_half] = _pack_qdo_ck_k32(
                                     m_sub,
@@ -1585,7 +1870,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                         )
                                         rocdl.sched_group_barrier(_MFMA_MASK, 1, 0)
 
-                        for k_iter in range_constexpr(D // 32):
+                        for k_iter in range_constexpr(DQ_C // 32):
                             for m_half in range_constexpr(M_HALVES):
                                 q_pack = q_packs[k_iter][m_half]
                                 for n_grp in range_constexpr(CK_N_GROUPS):
@@ -1599,7 +1884,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                 do_handoff and _next_load_it < ITEMS_PER_LANE
                             ):
                                 q_v, do_v = _load_qdo_item(
-                                    head_idx, m_tile + fx.Index(1), _next_load_it
+                                    head_idx, _phys(m_tile + fx.Index(1)), _next_load_it
                                 )
                                 next_q[_next_load_it] = q_v
                                 next_do[_next_load_it] = do_v
@@ -1611,7 +1896,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                 # the real tile shapes, but handled by the elif chain
                                 # either way).
                                 next_lse, next_dm = _load_lse_item(
-                                    head_idx, m_tile + fx.Index(1)
+                                    head_idx, _phys(m_tile + fx.Index(1))
                                 )
                                 _lse_issued = True
                             rocdl.sched_group_barrier(_VMEM_MASK, 1, 0)
@@ -1626,7 +1911,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                             for _pad_it in range_constexpr(ITEMS_PER_LANE):
                                 if const_expr(_pad_it >= _next_load_it):
                                     q_v, do_v = _load_qdo_item(
-                                        head_idx, m_tile + fx.Index(1), _pad_it
+                                        head_idx, _phys(m_tile + fx.Index(1)), _pad_it
                                     )
                                     next_q[_pad_it] = q_v
                                     next_do[_pad_it] = do_v
@@ -1635,7 +1920,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                 # (e.g. K_STEPS==0 at some D) -- issue plainly, still
                                 # ahead of the store below.
                                 next_lse, next_dm = _load_lse_item(
-                                    head_idx, m_tile + fx.Index(1)
+                                    head_idx, _phys(m_tile + fx.Index(1))
                                 )
                                 _lse_issued = True
 
@@ -1645,23 +1930,30 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                         # separate call; serial "all": consumed a few lines below).
                         _sdp[0], _sdp[1] = s_accs, dp_accs
 
-                    # ---- P (for dV) and dS' (for dK/dQ, scale deferred to store/atomic-add),
+                    # ---- P (for dV) and dS' (for dK/dQ, scale deferred to
+                    # store/atomic-add),
                     # both stored TRANSPOSED [n,m] ----
                     # m_within = lane_div_32*4 + (r//4)*8 + r%4: within each group of 4
-                    # consecutive r (same r//4), m_within increments by 1 -- 4 CONTIGUOUS
+                    # consecutive r (same r//4), m_within increments by 1 -- 4
+                    # CONTIGUOUS
                     # lds_lse/lds_dm addresses. Load each group as one v4 (instead of 4
                     # scalar ds_read) and index within the group by r%4; cuts LDS
-                    # instruction count for this epilogue 4x (32 scalar reads -> 8 v4 reads).
+                    # instruction count for this epilogue 4x (32 scalar reads -> 8 v4
+                    # reads).
                     if const_expr(_do_epiB and not _do_gemm1):
                         # epiB-only pipeline call: recover s/dp handed over by the
                         # preceding (separate) GEMM1 phase invocation.
                         s_accs, dp_accs = _sdp[0], _sdp[1]
                     if const_expr(_do_epiB):
                         v4f32_type = Vec.make_type(4, fx.Float32)
-                        # N-split register-only handoff: per-lane P/dS tiles, one 4-wide pack
-                        # per acc-index ai=n_grp*M_HALVES+m_half. GEMM2 (N-split) consumes
-                        # P directly as its A-operand (Pᵀ) with no LDS round-trip (dS still
-                        # routes through lds_ds, since it also feeds GEMM4/dQ). The (ai, r)
+                        # N-split register-only handoff: per-lane P/dS tiles, one 4-wide
+                        # pack
+                        # per acc-index ai=n_grp*M_HALVES+m_half. GEMM2 (N-split)
+                        # consumes
+                        # P directly as its A-operand (Pᵀ) with no LDS round-trip (dS
+                        # still
+                        # routes through lds_ds, since it also feeds GEMM4/dQ). The (ai,
+                        # r)
                         # order here IS the TransposeC A-operand layout because our
                         # GEMM0 K32 s_accs already place P at n=lane%16+wave*16+n_grp*64
                         # (fixed/lane), m=lane//16*4+r+m_half*16.
@@ -1674,8 +1966,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                             for _ in range(M_HALVES * CK_N_GROUPS)
                         ]
                         # Loop n-groups so all of BLOCK_N (not just wave*16) is filled.
-                        # lse_grp/dm_grp depend only on m_half (via lse_read_base below),
-                        # not n_grp -- load each ONCE here, before the n_grp loop, instead
+                        # lse_grp/dm_grp depend only on m_half (via lse_read_base
+                        # below),
+                        # not n_grp -- load each ONCE here, before the n_grp loop,
+                        # instead
                         # of CK_N_GROUPS redundant re-reads per m_half.
                         lse_grps_hoisted, dm_grps_hoisted = [], []
                         for m_half in range_constexpr(M_HALVES):
@@ -1688,308 +1982,463 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                 Vec.load(v4f32_type, lds_dm, [lse_read_base])
                             )
                         # Run the body below twice, computing/storing P on pass 0 and
-                        # dS on pass 1, instead of both in one fused pass. p_val/valid_mn
+                        # dS on pass 1, instead of both in one fused pass.
+                        # p_val/valid_mn
                         # are carried from pass 0 to pass 1 as SSA values via these
                         # constexpr dicts, so pass 1 recomputes no arithmetic and
                         # re-reads no LDS -- the emitted work is the same, only its
                         # order differs.
-                        _epi_passes = 2
-                        _epi_p_vals, _epi_valids, _epi_keeps = {}, {}, {}
-                        for _epi_pass in range_constexpr(_epi_passes):
-                            _epi_do_p = _epi_pass == 0
-                            _epi_do_ds = _epi_pass == 1
-                            # pass 0 (P-only) just finished -- run dP's MFMA now, before
-                            # pass 1 (dS-only) needs dp_accs. Stage order:
-                            # S (GEMM1 above) -> softmax/P (pass 0) -> dP (here)
-                            # -> dS (pass 1) -> dK.
-                            if const_expr(_epi_pass == 1):
-                                _do_gemm1_dp_only()
-                            # Holds n_grp==1's (ds_wide_elems, ds_wide_base_off) per
-                            # m_half until n_grp==2 arrives, so both can be fused into
-                            # one ds_write2st64_b64 at the flush site below.
-                            _ds_write2_pending = (
-                                [None] * M_HALVES
-                                if const_expr(_use_ds_write2_asm)
-                                else None
-                            )
-                            for n_grp in range_constexpr(CK_N_GROUPS):
-                                n_within = (
-                                    lane_mod_16
-                                    + wave * fx.Index(16)
-                                    + n_grp * fx.Index(NUM_WAVES * 16)
-                                )
-                                n_row_abs = n_within + n_start
-                                n_ok = n_row_abs < this_seqlen_k
-                                for m_half in range_constexpr(M_HALVES):
-                                    lse_grp = lse_grps_hoisted[m_half]
-                                    dm_grp = dm_grps_hoisted[m_half]
-                                    ai = n_grp * M_HALVES + m_half
-                                    ds_wide_elems = (
-                                        [] if const_expr(_use_ds_writer_wide) else None
-                                    )
-                                    ds_wide_base_off = None
-                                    if const_expr(has_dropout and _epi_do_p):
-                                        drop_bits = _dropout_quad_keep_bits(
-                                            n_row_abs,
-                                            lane_div_16 * 4
-                                            + lane_mod_4
-                                            + m_half * 16
-                                            + (m_sub * 32)
-                                            + m_start,
+                        _dp_accs_in = list(dp_accs)
+
+                        def _epi_body(masked):
+                            # dP GEMM accumulates in place: each branch restarts from
+                            # the input.
+                            dp_accs[:] = _dp_accs_in
+                            _epi_passes = 2
+                            _epi_p_vals, _epi_valids, _epi_keeps = {}, {}, {}
+                            _epi_hstu_g = {}
+                            _hstu_vis = {}
+                            if const_expr(HSTU_MASK_SKIP and masked):
+                                _hv_keys = [
+                                    (n_grp, m_half, r)
+                                    for n_grp in range(CK_N_GROUPS)
+                                    for m_half in range(M_HALVES)
+                                    for r in range(4)
+                                ]
+                                _hv_m0 = m_start + (m_sub * 32)
+                                _hv_rows = min(32, BLOCK_M)
+
+                                def _hv_all(_names, *_state):
+                                    bits = []
+                                    for n_grp, m_half, r in _hv_keys:
+                                        n_abs = (
+                                            lane_mod_16
+                                            + wave * fx.Index(16)
+                                            + n_grp * fx.Index(NUM_WAVES * 16)
+                                            + n_start
                                         )
-                                    for r in range_constexpr(4):
-                                        m_within = lane_div_16 * 4 + r + m_half * 16
-                                        if const_expr(_epi_do_p):
-                                            m_row_abs = (
-                                                m_within + (m_sub * 32) + m_start
+                                        m_abs = (
+                                            lane_div_16 * 4 + r + m_half * 16 + _hv_m0
+                                        )
+                                        bits.append(
+                                            _hstu_visible(m_abs, n_abs).ir_value()
+                                        )
+                                    return bits
+
+                                _hv_true = fx.Int32(0) == fx.Int32(0)
+                                _hv_bits = scf_if_dispatch(
+                                    hstu_sm.tile_needs_mask(
+                                        fx.Int32(_hv_m0),
+                                        fx.Int32(_hv_m0 + fx.Index(_hv_rows - 1)),
+                                        fx.Int32(n_start),
+                                        fx.Int32(n_start + fx.Index(BLOCK_N - 1)),
+                                    ),
+                                    _hv_all,
+                                    state_names=tuple(
+                                        "_hv%d" % i for i in range(len(_hv_keys))
+                                    ),
+                                    state_values=[_hv_true for _ in _hv_keys],
+                                )
+                                if not isinstance(_hv_bits, (list, tuple)):
+                                    _hv_bits = [_hv_bits]
+                                for _hk, _hb in zip(_hv_keys, _hv_bits):
+                                    _hstu_vis[_hk] = ArithValue(_raw(_hb))
+                            for _epi_pass in range_constexpr(_epi_passes):
+                                _epi_do_p = _epi_pass == 0
+                                _epi_do_ds = _epi_pass == 1
+                                # pass 0 (P-only) just finished -- run dP's MFMA now,
+                                # before
+                                # pass 1 (dS-only) needs dp_accs. Stage order:
+                                # S (GEMM1 above) -> softmax/P (pass 0) -> dP (here)
+                                # -> dS (pass 1) -> dK.
+                                if const_expr(_epi_pass == 1):
+                                    _do_gemm1_dp_only()
+                                # Holds n_grp==1's (ds_wide_elems, ds_wide_base_off) per
+                                # m_half until n_grp==2 arrives, so both can be fused
+                                # into
+                                # one ds_write2st64_b64 at the flush site below.
+                                _ds_write2_pending = (
+                                    [None] * M_HALVES
+                                    if const_expr(_use_ds_write2_asm)
+                                    else None
+                                )
+                                for n_grp in range_constexpr(CK_N_GROUPS):
+                                    n_within = (
+                                        lane_mod_16
+                                        + wave * fx.Index(16)
+                                        + n_grp * fx.Index(NUM_WAVES * 16)
+                                    )
+                                    n_row_abs = n_within + n_start
+                                    n_ok = n_row_abs < this_seqlen_k
+                                    for m_half in range_constexpr(M_HALVES):
+                                        lse_grp = lse_grps_hoisted[m_half]
+                                        dm_grp = dm_grps_hoisted[m_half]
+                                        ai = n_grp * M_HALVES + m_half
+                                        ds_wide_elems = (
+                                            []
+                                            if const_expr(_use_ds_writer_wide)
+                                            else None
+                                        )
+                                        ds_wide_base_off = None
+                                        if const_expr(has_dropout and _epi_do_p):
+                                            drop_bits = _dropout_quad_keep_bits(
+                                                n_row_abs,
+                                                lane_div_16 * 4
+                                                + lane_mod_4
+                                                + m_half * 16
+                                                + (m_sub * 32)
+                                                + m_start,
                                             )
-                                            m_valid = m_row_abs < this_seqlen_q
-                                            # This predicate must guard the global
-                                            # bias load itself. Applying it only to P
-                                            # below is too late: tail lanes would have
-                                            # already read past the final bias plane.
-                                            bias_load_valid = _am(m_valid & n_ok)
-                                            lse_val = Vec(lse_grp)[r]
-                                            s_val = Vec(s_accs[ai])[r]
-                                            if const_expr(has_bias):
-                                                b_off = fx.Index(m_row_abs) * fx.Index(
-                                                    bias_stride_q
-                                                ) + fx.Index(n_row_abs)
-                                                # Redirect invalid lanes to the
-                                                # plane's first element (always in
-                                                # bounds); valid_mn below suppresses
-                                                # the loaded value.
-                                                safe_b_off = bias_load_valid.select(
-                                                    fx.Index(b_off), fx.Index(0)
+                                        for r in range_constexpr(4):
+                                            m_within = lane_div_16 * 4 + r + m_half * 16
+                                            if const_expr(_epi_do_p):
+                                                m_row_abs = (
+                                                    m_within + (m_sub * 32) + m_start
                                                 )
-                                                b_elem = _bops.buffer_load(
-                                                    bias_rsrc,
-                                                    safe_b_off,
-                                                    vec_width=1,
-                                                    dtype=elem_dtype,
-                                                )
-                                                b_f32 = Vec.from_elements(
-                                                    [b_elem], elem_dtype
-                                                ).to(fx.Float32)[0]
-                                            valid_mn = bias_load_valid
-                                            if const_expr(
-                                                causal_mode == CAUSAL_TOP_LEFT
-                                            ):
-                                                valid_mn = valid_mn & (
-                                                    n_row_abs <= m_row_abs
-                                                )
-                                            if const_expr(
-                                                causal_mode == CAUSAL_BOTTOM_RIGHT
-                                            ):
-                                                # Diagonal pinned to the end of
-                                                # both sequences; no unsigned wrap.
-                                                valid_mn = valid_mn & (
-                                                    n_row_abs + this_seqlen_q
-                                                    <= m_row_abs + this_seqlen_k
-                                                )
-                                            if const_expr(window_left >= 0):
-                                                valid_mn = valid_mn & _window_keep(
-                                                    causal_mode,
-                                                    window_left,
-                                                    n_row_abs,
-                                                    m_row_abs,
-                                                    this_seqlen_q,
-                                                    this_seqlen_k,
-                                                )
-                                            neg_log2e_lse = fx.Float32(
-                                                arith.mulf(
-                                                    _raw(lse_val),
-                                                    _raw(fx.Float32(-_LOG2E)),
-                                                    fastmath=fm,
-                                                )
-                                            )
-                                            # _softmax_p computes
-                                            # exp2(log2e*scale*QK + offset).
-                                            # Add log2e*bias to the offset directly
-                                            # instead of rewriting QK+bias/scale;
-                                            # the latter is undefined at scale==0.
-                                            if const_expr(has_bias):
-                                                bias_log2e = fx.Float32(
-                                                    arith.mulf(
-                                                        _raw(b_f32),
-                                                        _raw(log2e_cst),
-                                                        fastmath=fm,
+                                                m_valid = m_row_abs < this_seqlen_q
+                                                # This predicate must guard the global
+                                                # bias load itself. Applying it only to
+                                                # P
+                                                # below is too late: tail lanes would
+                                                # have
+                                                # already read past the final bias
+                                                # plane.
+                                                bias_load_valid = _am(m_valid & n_ok)
+                                                lse_val = Vec(lse_grp)[r]
+                                                s_val = Vec(s_accs[ai])[r]
+                                                if const_expr(has_bias):
+                                                    b_off = fx.Index(
+                                                        m_row_abs
+                                                    ) * fx.Index(
+                                                        bias_stride_q
+                                                    ) + fx.Index(n_row_abs)
+                                                    # Redirect invalid lanes to the
+                                                    # plane's first element (always in
+                                                    # bounds); valid_mn below suppresses
+                                                    # the loaded value.
+                                                    safe_b_off = bias_load_valid.select(
+                                                        fx.Index(b_off), fx.Index(0)
                                                     )
-                                                )
+                                                    b_elem = _bops.buffer_load(
+                                                        bias_rsrc,
+                                                        safe_b_off,
+                                                        vec_width=1,
+                                                        dtype=elem_dtype,
+                                                    )
+                                                    b_f32 = Vec.from_elements(
+                                                        [b_elem], elem_dtype
+                                                    ).to(fx.Float32)[0]
+                                                valid_mn = bias_load_valid
+                                                if const_expr(not masked):
+                                                    valid_mn = fx.Int32(0) == fx.Int32(
+                                                        0
+                                                    )
+                                                elif const_expr(
+                                                    HSTU and not HSTU_MASK_SKIP
+                                                ):
+                                                    valid_mn = valid_mn & _hstu_visible(
+                                                        m_row_abs, n_row_abs
+                                                    )
+                                                elif const_expr(HSTU):
+                                                    valid_mn = (
+                                                        valid_mn
+                                                        & _hstu_vis[(n_grp, m_half, r)]
+                                                    )
+                                                if const_expr(
+                                                    causal_mode == CAUSAL_TOP_LEFT
+                                                ):
+                                                    valid_mn = valid_mn & (
+                                                        n_row_abs <= m_row_abs
+                                                    )
+                                                if const_expr(
+                                                    causal_mode == CAUSAL_BOTTOM_RIGHT
+                                                ):
+                                                    # Diagonal pinned to the end of
+                                                    # both sequences; no unsigned wrap.
+                                                    valid_mn = valid_mn & (
+                                                        n_row_abs + this_seqlen_q
+                                                        <= m_row_abs + this_seqlen_k
+                                                    )
+                                                if const_expr(window_left >= 0):
+                                                    valid_mn = valid_mn & _window_keep(
+                                                        causal_mode,
+                                                        window_left,
+                                                        n_row_abs,
+                                                        m_row_abs,
+                                                        this_seqlen_q,
+                                                        this_seqlen_k,
+                                                    )
                                                 neg_log2e_lse = fx.Float32(
-                                                    arith.addf(
-                                                        _raw(neg_log2e_lse),
-                                                        _raw(bias_log2e),
+                                                    arith.mulf(
+                                                        _raw(lse_val),
+                                                        _raw(fx.Float32(-_LOG2E)),
                                                         fastmath=fm,
                                                     )
                                                 )
-                                            p_val = _softmax_p(
-                                                s_val,
-                                                neg_log2e_lse,
-                                                log2e_scale_cst,
-                                                valid_mn,
-                                                fm,
-                                            )
-                                            _epi_p_vals[(n_grp, m_half, r)] = p_val
-                                            _epi_valids[(n_grp, m_half, r)] = valid_mn
-                                            # dV uses the dropped, rescaled P; dS and
-                                            # the D_vec correction keep the undropped
-                                            # P, and dP is masked the same way below.
-                                            p_dv_val = p_val
-                                            if const_expr(has_dropout):
-                                                # Bit 4*r keeps (row r, column).
-                                                # Inverted-dropout scale folded in.
-                                                keep_scale = (
-                                                    (drop_bits & fx.Int32(1 << (4 * r)))
-                                                    != fx.Int32(0)
-                                                ).select(dropout_rp, fx.Float32(0.0))
-                                                _epi_keeps[(n_grp, m_half, r)] = (
-                                                    keep_scale
-                                                )
-                                                p_dv_val = _mulf(
-                                                    p_val,
-                                                    keep_scale,
+                                                # _softmax_p computes
+                                                # exp2(log2e*scale*QK + offset).
+                                                # Add log2e*bias to the offset directly
+                                                # instead of rewriting QK+bias/scale;
+                                                # the latter is undefined at scale==0.
+                                                if const_expr(has_bias):
+                                                    bias_log2e = fx.Float32(
+                                                        arith.mulf(
+                                                            _raw(b_f32),
+                                                            _raw(log2e_cst),
+                                                            fastmath=fm,
+                                                        )
+                                                    )
+                                                    neg_log2e_lse = fx.Float32(
+                                                        arith.addf(
+                                                            _raw(neg_log2e_lse),
+                                                            _raw(bias_log2e),
+                                                            fastmath=fm,
+                                                        )
+                                                    )
+                                                p_val = _softmax_p(
+                                                    s_val,
+                                                    neg_log2e_lse,
+                                                    log2e_scale_cst,
+                                                    valid_mn,
                                                     fm,
                                                 )
-                                        else:
-                                            p_val = _epi_p_vals[(n_grp, m_half, r)]
-                                            valid_mn = _epi_valids[(n_grp, m_half, r)]
-                                        if const_expr(_epi_do_ds):
-                                            dm_val = Vec(dm_grp)[r]
-                                            dp_val = Vec(dp_accs[ai])[r]
-                                            if const_expr(has_dropout):
-                                                dp_val = _mulf(
-                                                    dp_val,
-                                                    _epi_keeps[(n_grp, m_half, r)],
-                                                    fm,
+                                                if const_expr(HSTU_SILU):
+                                                    p_val, hstu_g = _hstu_p_grad(
+                                                        s_val, lse_val, valid_mn
+                                                    )
+                                                    _epi_hstu_g[(n_grp, m_half, r)] = (
+                                                        hstu_g
+                                                    )
+                                                _epi_p_vals[(n_grp, m_half, r)] = p_val
+                                                _epi_valids[(n_grp, m_half, r)] = (
+                                                    valid_mn
                                                 )
-                                            ds_val = _grad_ds_unscaled(
-                                                p_val, dp_val, dm_val, valid_mn, fm
-                                            )
-                                        # Register-only handoff for GEMM2 (dV/dK): stash P/dS
-                                        # into per-(ai,r) rmem; the N-split GEMM2 reads these
-                                        # instead of lds_p/lds_ds. BUT dS ALSO feeds GEMM4/dQ,
-                                        # which still consumes it from lds_ds (dS->dQ
-                                        # routes through LDS) -- so keep the lds_ds write;
-                                        # only the lds_p write is dropped (P feeds only
-                                        # dV/GEMM2).
-                                        if const_expr(_epi_do_p):
-                                            fx.memref_store(
-                                                Vec.from_elements(
-                                                    [p_dv_val], fx.Float32
-                                                ).to(elem_dtype)[0],
-                                                p_regs_ns[ai],
-                                                r,
-                                            )
-                                        if const_expr(_epi_do_ds):
-                                            fx.memref_store(
-                                                Vec.from_elements(
-                                                    [ds_val], fx.Float32
-                                                ).to(elem_dtype)[0],
-                                                ds_regs_ns[ai],
-                                                r,
-                                            )
-                                            m_local = m_within + (m_sub * 32)
-                                            n_local = n_within
-                                            if const_expr(emit_dbias):
-                                                # Bound only on the P pass;
-                                                # recompute, don't reuse.
-                                                db_off_ok = (
-                                                    m_local + m_start
-                                                ) * seq_N_idx + (n_local + n_start)
-                                                _bops.buffer_store(
-                                                    _raw(ds_val),
-                                                    dbias_rsrc,
-                                                    valid_mn.select(
-                                                        fx.Index(db_off_ok),
-                                                        dbias_plane_elems,
-                                                    ),
-                                                )
-                                            # Default [n,m] m-contiguous store, UNLESS _use_ds_tr
-                                            # (paired with the ds_read_tr A-operand read below --
-                                            # _dq_ds_pack_gemm4_tr) -- then use the
-                                            # swizzled layout (_ck_ds_off).
-                                            if const_expr(_use_ds_writer_wide):
-                                                # Buffer this group's 4 ds_val's (r=0..3,
-                                                # contiguous _ck_ds_off addresses) and issue
-                                                # ONE v4 store after the loop instead of 4
-                                                # scalar ones.
-                                                ds_wide_elems.append(ds_val)
-                                                if const_expr(r == 0):
-                                                    ds_wide_base_off = _ck_ds_off(
-                                                        m_local, n_local
+                                                # dV uses the dropped, rescaled P; dS
+                                                # and
+                                                # the D_vec correction keep the
+                                                # undropped
+                                                # P, and dP is masked the same way
+                                                # below.
+                                                p_dv_val = p_val
+                                                if const_expr(has_dropout):
+                                                    # Bit 4*r keeps (row r, column).
+                                                    # Inverted-dropout scale folded in.
+                                                    keep_scale = (
+                                                        (
+                                                            drop_bits
+                                                            & fx.Int32(1 << (4 * r))
+                                                        )
+                                                        != fx.Int32(0)
+                                                    ).select(
+                                                        dropout_rp, fx.Float32(0.0)
+                                                    )
+                                                    _epi_keeps[(n_grp, m_half, r)] = (
+                                                        keep_scale
+                                                    )
+                                                    p_dv_val = _mulf(
+                                                        p_val,
+                                                        keep_scale,
+                                                        fm,
                                                     )
                                             else:
-                                                ds_off = (
-                                                    _ck_ds_off(m_local, n_local)
-                                                    if const_expr(_use_ds_tr)
-                                                    else (n_local * LDS_MPAD + m_local)
+                                                p_val = _epi_p_vals[(n_grp, m_half, r)]
+                                                valid_mn = _epi_valids[
+                                                    (n_grp, m_half, r)
+                                                ]
+                                            if const_expr(_epi_do_ds):
+                                                dm_val = Vec(dm_grp)[r]
+                                                dp_val = Vec(dp_accs[ai])[r]
+                                                if const_expr(has_dropout):
+                                                    dp_val = _mulf(
+                                                        dp_val,
+                                                        _epi_keeps[(n_grp, m_half, r)],
+                                                        fm,
+                                                    )
+                                                ds_val = _grad_ds_unscaled(
+                                                    p_val, dp_val, dm_val, valid_mn, fm
                                                 )
-                                                Vec.from_elements(
-                                                    [ds_val], fx.Float32
-                                                ).to(elem_dtype).store(lds_ds, [ds_off])
-                                    # end for r in range_constexpr(4): flush the buffered wide dS
-                                    # store, firing only on the branch that populated ds_wide_elems.
-                                    if const_expr(_epi_do_ds and _use_ds_writer_wide):
-                                        if const_expr(_use_ds_write2_asm):
-                                            # Fused write2 pattern:
-                                            # n_grp==0 stays a plain wide store, n_grp==1's
-                                            # payload is held until n_grp==2 arrives, then both
-                                            # are fused into ONE ds_write2st64_b64 hand-asm call
-                                            # (n_grp==1's base address as ADDR/offset0, n_grp==2
-                                            # at the fixed +4-ST64-unit delta as offset1 -- see
-                                            # _ds_write2st64_b64_asm and _DS_WRITE2_OFFSET1_ST64).
-                                            if const_expr(n_grp == 0):
+                                                if const_expr(HSTU_SILU):
+                                                    ds_val = valid_mn.select(
+                                                        dp_val
+                                                        * _epi_hstu_g[
+                                                            (n_grp, m_half, r)
+                                                        ],
+                                                        fx.Float32(0.0),
+                                                    )
+                                            # Register-only handoff for GEMM2 (dV/dK):
+                                            # stash P/dS
+                                            # into per-(ai,r) rmem; the N-split GEMM2
+                                            # reads these
+                                            # instead of lds_p/lds_ds. BUT dS ALSO feeds
+                                            # GEMM4/dQ,
+                                            # which still consumes it from lds_ds
+                                            # (dS->dQ
+                                            # routes through LDS) -- so keep the lds_ds
+                                            # write;
+                                            # only the lds_p write is dropped (P feeds
+                                            # only
+                                            # dV/GEMM2).
+                                            if const_expr(_epi_do_p):
+                                                fx.memref_store(
+                                                    Vec.from_elements(
+                                                        [p_dv_val], fx.Float32
+                                                    ).to(elem_dtype)[0],
+                                                    p_regs_ns[ai],
+                                                    r,
+                                                )
+                                            if const_expr(_epi_do_ds):
+                                                fx.memref_store(
+                                                    Vec.from_elements(
+                                                        [ds_val], fx.Float32
+                                                    ).to(elem_dtype)[0],
+                                                    ds_regs_ns[ai],
+                                                    r,
+                                                )
+                                                m_local = m_within + (m_sub * 32)
+                                                n_local = n_within
+                                                if const_expr(emit_dbias):
+                                                    # Bound only on the P pass;
+                                                    # recompute, don't reuse.
+                                                    db_off_ok = (
+                                                        m_local + m_start
+                                                    ) * seq_N_idx + (n_local + n_start)
+                                                    _bops.buffer_store(
+                                                        _raw(ds_val),
+                                                        dbias_rsrc,
+                                                        valid_mn.select(
+                                                            fx.Index(db_off_ok),
+                                                            dbias_plane_elems,
+                                                        ),
+                                                    )
+                                                # Default [n,m] m-contiguous store,
+                                                # UNLESS _use_ds_tr
+                                                # (paired with the ds_read_tr A-operand
+                                                # read below --
+                                                # _dq_ds_pack_gemm4_tr) -- then use the
+                                                # swizzled layout (_ck_ds_off).
+                                                if const_expr(HSTU_NO_DQ):
+                                                    pass
+                                                elif const_expr(_use_ds_writer_wide):
+                                                    # Buffer this group's 4 ds_val's
+                                                    # (r=0..3,
+                                                    # contiguous _ck_ds_off addresses)
+                                                    # and issue
+                                                    # ONE v4 store after the loop
+                                                    # instead of 4
+                                                    # scalar ones.
+                                                    ds_wide_elems.append(ds_val)
+                                                    if const_expr(r == 0):
+                                                        ds_wide_base_off = _ck_ds_off(
+                                                            m_local, n_local
+                                                        )
+                                                else:
+                                                    ds_off = (
+                                                        _ck_ds_off(m_local, n_local)
+                                                        if const_expr(_use_ds_tr)
+                                                        else (
+                                                            n_local * LDS_MPAD + m_local
+                                                        )
+                                                    )
+                                                    Vec.from_elements(
+                                                        [ds_val], fx.Float32
+                                                    ).to(elem_dtype).store(
+                                                        lds_ds, [ds_off]
+                                                    )
+                                        # end for r in range_constexpr(4): flush the
+                                        # buffered wide dS
+                                        # store, firing only on the branch that
+                                        # populated ds_wide_elems.
+                                        if const_expr(
+                                            _epi_do_ds
+                                            and _use_ds_writer_wide
+                                            and not HSTU_NO_DQ
+                                        ):
+                                            if const_expr(_use_ds_write2_asm):
+                                                # Fused write2 pattern:
+                                                # n_grp==0 stays a plain wide store,
+                                                # n_grp==1's
+                                                # payload is held until n_grp==2
+                                                # arrives, then both
+                                                # are fused into ONE ds_write2st64_b64
+                                                # hand-asm call
+                                                # (n_grp==1's base address as
+                                                # ADDR/offset0, n_grp==2
+                                                # at the fixed +4-ST64-unit delta as
+                                                # offset1 -- see
+                                                # _ds_write2st64_b64_asm and
+                                                # _DS_WRITE2_OFFSET1_ST64).
+                                                if const_expr(n_grp == 0):
+                                                    Vec.from_elements(
+                                                        ds_wide_elems, fx.Float32
+                                                    ).to(elem_dtype).store(
+                                                        lds_ds, [ds_wide_base_off]
+                                                    )
+                                                elif const_expr(n_grp == 1):
+                                                    _ds_write2_pending[m_half] = (
+                                                        ds_wide_elems,
+                                                        ds_wide_base_off,
+                                                    )
+                                                else:
+                                                    _prev_elems, _prev_base_off = (
+                                                        _ds_write2_pending[m_half]
+                                                    )
+                                                    data0 = (
+                                                        Vec.from_elements(
+                                                            _prev_elems, fx.Float32
+                                                        )
+                                                        .to(elem_dtype)
+                                                        .bitcast(fx.Int32)
+                                                        .ir_value()
+                                                    )
+                                                    data1 = (
+                                                        Vec.from_elements(
+                                                            ds_wide_elems, fx.Float32
+                                                        )
+                                                        .to(elem_dtype)
+                                                        .bitcast(fx.Int32)
+                                                        .ir_value()
+                                                    )
+                                                    _ds_write2st64_b64_asm(
+                                                        _prev_base_off,
+                                                        lds_ds_off,
+                                                        data0,
+                                                        data1,
+                                                        _DS_WRITE2_OFFSET1_ST64,
+                                                    )
+                                                rocdl.sched_group_barrier(
+                                                    _LDS_WRITE_MASK, 1, 0
+                                                )
+                                            else:
                                                 Vec.from_elements(
                                                     ds_wide_elems, fx.Float32
                                                 ).to(elem_dtype).store(
                                                     lds_ds, [ds_wide_base_off]
                                                 )
-                                            elif const_expr(n_grp == 1):
-                                                _ds_write2_pending[m_half] = (
-                                                    ds_wide_elems,
-                                                    ds_wide_base_off,
+                                                rocdl.sched_group_barrier(
+                                                    _LDS_WRITE_MASK, 1, 0
                                                 )
-                                            else:
-                                                _prev_elems, _prev_base_off = (
-                                                    _ds_write2_pending[m_half]
-                                                )
-                                                data0 = (
-                                                    Vec.from_elements(
-                                                        _prev_elems, fx.Float32
-                                                    )
-                                                    .to(elem_dtype)
-                                                    .bitcast(fx.Int32)
-                                                    .ir_value()
-                                                )
-                                                data1 = (
-                                                    Vec.from_elements(
-                                                        ds_wide_elems, fx.Float32
-                                                    )
-                                                    .to(elem_dtype)
-                                                    .bitcast(fx.Int32)
-                                                    .ir_value()
-                                                )
-                                                _ds_write2st64_b64_asm(
-                                                    _prev_base_off,
-                                                    lds_ds_off,
-                                                    data0,
-                                                    data1,
-                                                    _DS_WRITE2_OFFSET1_ST64,
-                                                )
-                                            rocdl.sched_group_barrier(
-                                                _LDS_WRITE_MASK, 1, 0
-                                            )
-                                        else:
-                                            Vec.from_elements(
-                                                ds_wide_elems, fx.Float32
-                                            ).to(elem_dtype).store(
-                                                lds_ds, [ds_wide_base_off]
-                                            )
-                                            rocdl.sched_group_barrier(
-                                                _LDS_WRITE_MASK, 1, 0
-                                            )
 
+                        if const_expr(_SPLIT_EPI):
+                            _ft_m0 = m_start + (m_sub * 32)
+                            _ft_inb = (
+                                _ft_m0 + fx.Index(min(32, BLOCK_M)) <= this_seqlen_q
+                            ) & (n_start + fx.Index(BLOCK_N) <= this_seqlen_k)
+                            _ft_needs = hstu_sm.tile_needs_mask(
+                                fx.Int32(_ft_m0),
+                                fx.Int32(_ft_m0 + fx.Index(min(32, BLOCK_M) - 1)),
+                                fx.Int32(n_start),
+                                fx.Int32(n_start + fx.Index(BLOCK_N - 1)),
+                            )
+                            _ft_full = _ft_needs.select(
+                                fx.Int32(0) == fx.Int32(1), _ft_inb
+                            )
+                            scf_if_dispatch(
+                                _ft_full,
+                                lambda *_: _epi_body(False),
+                                lambda *_: _epi_body(True),
+                            )
+                        else:
+                            _epi_body(True)
                         rocdl.sched_barrier(0)
 
                         gpu.barrier()
@@ -2001,13 +2450,15 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
 
                     def _do_gemm4_dq():
                         # ---- dQ GEMM4: Gemm4BlockWarps=1x4x1, 16x16x32 with
-                        # SGradRegSlice A-operand and register-resident K^T B. k4_loops =
+                        # SGradRegSlice A-operand and register-resident K^T B. k4_loops
+                        # =
                         # WAVE_N_TILES (= kN0/kK4): prefetch the next dS LDS slice while
                         # MFMA-ing the current one.
                         if const_expr(_use_ds4_residency):
                             # Read each n_sub_iter's dS-transpose slice ONCE per m_half
                             # (mirrors kt_gemm4_regs's existing residency-cache pattern)
-                            # and reuse it across every d_iter this wave owns, instead of
+                            # and reuse it across every d_iter this wave owns, instead
+                            # of
                             # re-reading the IDENTICAL LDS data once per d_iter -- pure
                             # register reuse, no LDS re-read at all.
                             for m_half in range_constexpr(M_HALVES):
@@ -2097,10 +2548,14 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                         rocdl.sched_group_barrier(_MFMA_MASK, 1, 0)
                                         rocdl.sched_group_barrier(_LDS_READ_MASK, 1, 0)
                                     if const_expr(_use_kt_tr):
-                                        # KPart path: the KT-tr B-operand's free dim (output d) is
-                                        # KPack layout d = wave*16 + (lane%16) + 64*j1, with
-                                        # j1 = d_iter (which KPack half). The MFMA output column
-                                        # (lane%16) therefore maps to this d, not the contiguous
+                                        # KPart path: the KT-tr B-operand's free dim
+                                        # (output d) is
+                                        # KPack layout d = wave*16 + (lane%16) + 64*j1,
+                                        # with
+                                        # j1 = d_iter (which KPack half). The MFMA
+                                        # output column
+                                        # (lane%16) therefore maps to this d, not the
+                                        # contiguous
                                         # wave_d_sub_16*16 the scalar path uses.
                                         d_col_abs_dq = (
                                             wave * fx.Index(16)
@@ -2145,7 +2600,8 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                         # LDS round-trip. B-operand (dOᵀ/Qᵀ) spans full D: read
                         # every d-subtile straight off the plain lds_q/lds_do (all
                         # waves cooperatively wrote it; here each wave reads all D//16
-                        # bands for its own n-bands). acc index = mIter*NSPLIT_NITER + d_full.
+                        # bands for its own n-bands). acc index = mIter*NSPLIT_NITER +
+                        # d_full.
                         #
                         # Stage (a): batch ALL NSPLIT_NITER*M_HALVES q_pack/do_pack
                         # transpose reads into registers BEFORE the d_full loop issues
@@ -2164,14 +2620,17 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                             d_in_range_ns = (d_full * 16) < fx.Index(D)
                             d_band = d_in_range_ns.select(fx.Index(d_full), fx.Index(0))
                             for ks in range_constexpr(M_HALVES):
-                                qdo_tr_q_packs[d_full][ks] = _qdo_read_k16_tr(
-                                    m_sub, ks, d_band, cur_buf_elems, lds_q_off
-                                )
+                                if const_expr(d_full < DQ_C // 16):
+                                    qdo_tr_q_packs[d_full][ks] = _qdo_read_k16_tr(
+                                        m_sub, ks, d_band, cur_buf_elems, lds_q_off
+                                    )
                                 qdo_tr_do_packs[d_full][ks] = _qdo_read_k16_tr(
                                     m_sub, ks, d_band, cur_buf_elems, lds_do_off
                                 )
                                 rocdl.sched_group_barrier(_LDS_READ_MASK, 1, 0)
-                        for d_full in range_constexpr(NSPLIT_NITER):
+                        for d_full in range_constexpr(
+                            0 if _GEMM2_K32 else NSPLIT_NITER
+                        ):
                             d_in_range_ns = (d_full * 16) < fx.Index(D)
                             d_band = d_in_range_ns.select(fx.Index(d_full), fx.Index(0))
                             for ks in range_constexpr(M_HALVES):
@@ -2182,16 +2641,69 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                                     acc_i = mIter * NSPLIT_NITER + d_full
                                     ds_pack = fx.memref_load_vec(ds_regs_ns[ai])
                                     p_pack = fx.memref_load_vec(p_regs_ns[ai])
-                                    dv_accs[acc_i] = mfma_gemm16_tc(
-                                        p_pack, do_pack, dv_accs[acc_i]
+                                    dv_accs[acc_i] = mfma_gemm16_tc(  # noqa: B023
+                                        p_pack,
+                                        do_pack,
+                                        dv_accs[acc_i],  # noqa: B023
                                     )
-                                    dk_accs[acc_i] = mfma_gemm16_tc(
-                                        ds_pack, q_pack, dk_accs[acc_i]
-                                    )
+                                    if const_expr(d_full < DQ_C // 16):
+                                        dk_accs[acc_i] = mfma_gemm16_tc(  # noqa: B023
+                                            ds_pack,
+                                            q_pack,
+                                            dk_accs[acc_i],  # noqa: B023
+                                        )
                                     rocdl.sched_group_barrier(_MFMA_MASK, 1, 0)
                                     rocdl.sched_group_barrier(_LDS_READ_MASK, 1, 0)
+                        # Two 16-row halves as one K=32 MFMA: both operands concatenate
+                        # in the same order.
+                        for d_full in range_constexpr(
+                            NSPLIT_NITER if _GEMM2_K32 else 0
+                        ):
+                            q8 = None
+                            if const_expr(d_full < DQ_C // 16):
+                                q8 = _cat_k16(
+                                    qdo_tr_q_packs[d_full][0],
+                                    qdo_tr_q_packs[d_full][1],
+                                )
+                            do8 = _cat_k16(
+                                qdo_tr_do_packs[d_full][0], qdo_tr_do_packs[d_full][1]
+                            )
+                            for mIter in range_constexpr(CK_N_GROUPS):
+                                acc_i = mIter * NSPLIT_NITER + d_full
+                                a0, a1 = mIter * M_HALVES, mIter * M_HALVES + 1
+                                p8 = _cat_k16(
+                                    fx.memref_load_vec(p_regs_ns[a0]),
+                                    fx.memref_load_vec(p_regs_ns[a1]),
+                                )
+                                dv_accs[acc_i] = mfma_gemm32_tc(  # noqa: B023
+                                    p8,
+                                    do8,
+                                    dv_accs[acc_i],  # noqa: B023
+                                )
+                                if const_expr(d_full < DQ_C // 16):
+                                    ds8 = _cat_k16(
+                                        fx.memref_load_vec(ds_regs_ns[a0]),
+                                        fx.memref_load_vec(ds_regs_ns[a1]),
+                                    )
+                                    dk_accs[acc_i] = mfma_gemm32_tc(  # noqa: B023
+                                        ds8,
+                                        q8,
+                                        dk_accs[acc_i],  # noqa: B023
+                                    )
+                                rocdl.sched_group_barrier(_MFMA_MASK, 1, 0)
+                                rocdl.sched_group_barrier(_LDS_READ_MASK, 1, 0)
 
-                    _do_gemm4_dq()
+                    if const_expr(
+                        _EARLY_STORE
+                        and _do_gemm1
+                        and do_handoff
+                        and m_sub == M_SUBTILES - 1
+                    ):
+                        # Before the dQ atomics: vmcnt also counts atomics, so waiting
+                        # after them stalls.
+                        _store_next_tile()
+                    if const_expr(not HSTU_NO_DQ):
+                        _do_gemm4_dq()
                     _do_gemm2_dvdk()
                     rocdl.sched_barrier(0)
 
@@ -2201,15 +2713,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                     if const_expr(phase == "all"):
                         gpu.barrier()
 
-                if const_expr(_do_gemm1 and do_handoff):
-                    nxt_buf_elems = ((m_tile + fx.Index(1)) & fx.Index(1)) * fx.Index(
-                        LDS_Q_ELEMS
-                    )
-                    _store_qdo_regs_to_lds(next_q, next_do, nxt_buf_elems)
-                    nxt_lse_buf = ((m_tile + fx.Index(1)) & fx.Index(1)) * fx.Index(
-                        LDS_LSE_ELEMS
-                    )
-                    _store_lse_regs_to_lds(next_lse, next_dm, nxt_lse_buf)
+                if const_expr(
+                    _do_gemm1 and do_handoff and not (_EARLY_STORE and _do_stageb)
+                ):
+                    _store_next_tile()
 
                 if const_expr(phase == "gemm1"):
                     return _sdp[0], _sdp[1]
@@ -2249,10 +2756,66 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         store_scale_cst = fx.Float32(scale)
         dk_finals = loop_results[0:DV_DK_ACCS_PER_WAVE]
         dv_finals = loop_results[DV_DK_ACCS_PER_WAVE : 2 * DV_DK_ACCS_PER_WAVE]
+        if const_expr(_STAGE_DKV):
+            # Stage each wave's 16-row bands in LDS so stores cover whole rows.
+            gpu.barrier()
+            stage_w = fx.Index(wave) * fx.Index(16 * _DKV_SROW)
+            for mIter in range_constexpr(NSPLIT_MITER):
+                parts = [(D_QK, True, dk_store_rsrc)]
+                if const_expr(not HSTU_SHARED):
+                    parts.append((D_V, False, dv_store_rsrc))
+                for dt, is_dk, rsrc in parts:
+                    for d_full in range_constexpr(dt // 16):
+                        acc_i = mIter * NSPLIT_NITER + d_full
+                        if const_expr(is_dk):
+                            vals = [
+                                Vec(dk_finals[acc_i])[r] * store_scale_cst
+                                for r in range(4)
+                            ]
+                            if const_expr(HSTU_SHARED):
+                                vals = [
+                                    vals[r] + Vec(dv_finals[acc_i])[r] for r in range(4)
+                                ]
+                        else:
+                            vals = [Vec(dv_finals[acc_i])[r] for r in range(4)]
+                        off = (
+                            stage_w
+                            + lane_mod_16 * fx.Index(_DKV_SROW)
+                            + fx.Index(d_full * 16)
+                            + lane_div_16 * 4
+                        )
+                        Vec.from_elements(vals, fx.Float32).to(elem_dtype).store(
+                            lds_k, [off]
+                        )
+                    chunks = dt // 8
+                    for it in range_constexpr(16 * chunks // WARP_SIZE):
+                        idx = fx.Index(it * WARP_SIZE) + lane
+                        row = idx // fx.Index(chunks)
+                        chunk = idx % fx.Index(chunks)
+                        v8 = Vec.load(
+                            v8elem_type,
+                            lds_k,
+                            [stage_w + row * fx.Index(_DKV_SROW) + chunk * 8],
+                        )
+                        n_abs = (
+                            fx.Index(mIter * NUM_WAVES * 16)
+                            + wave * fx.Index(16)
+                            + row
+                            + n_start
+                        )
+                        if n_abs < this_seqlen_k:
+                            _bops.buffer_store(
+                                v8.ir_value(),
+                                rsrc,
+                                fx.Int32(
+                                    fx.Index(_kv_row_out(n_abs)) * fx.Index(dt)
+                                    + chunk * 8
+                                ),
+                            )
         # N-split C-distribution (rm1=4): wave W owns interleaved n-bands
         # n = mIter*64 + wave*16 + lane%16 (mIter in [0,NSPLIT_MITER)); each spans
         # full D: d = d_full*16 + lane//16*4 + r. acc index = mIter*NSPLIT_NITER+d_full.
-        for mIter in range_constexpr(NSPLIT_MITER):
+        for mIter in range_constexpr(0 if _STAGE_DKV else NSPLIT_MITER):
             n_row_abs = (
                 mIter * fx.Index(NUM_WAVES * 16)
                 + wave * fx.Index(16)
@@ -2260,7 +2823,7 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 + n_start
             )
             n_ok = n_row_abs < this_seqlen_k
-            n_safe = n_ok.select(n_row_abs, this_seqlen_k - fx.Index(1))
+            n_safe = n_ok.select(n_row_abs, k_last)
             kv_row_g = (
                 _kv_row_out_per_qhead(n_safe)
                 if const_expr(_use_ck_scope_dvdk)
@@ -2271,7 +2834,35 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
                 d_col_abs0 = d_full * fx.Index(16) + lane_div_16 * 4
                 d_ok0 = d_col_abs0 < fx.Index(D)
                 flat_col0 = fx.Int32(fx.Index(kv_row_g) * fx.Index(D) + d_col_abs0)
-                if const_expr(not (_dvdk_atomic and not _use_ck_scope_dvdk)):
+                if const_expr(DIRECT_DKV):
+                    hstu_dk_vals = [
+                        Vec(dk_finals[acc_i])[r] * store_scale_cst for r in range(4)
+                    ]
+                    hstu_dv_vals = [Vec(dv_finals[acc_i])[r] for r in range(4)]
+                    if const_expr(HSTU_SHARED):
+                        hstu_dk_vals = [
+                            hstu_dk_vals[r] + hstu_dv_vals[r] for r in range(4)
+                        ]
+                    if n_ok & (d_col_abs0 < fx.Index(D_QK)):
+                        _bops.buffer_store(
+                            Vec.from_elements(hstu_dk_vals, fx.Float32)
+                            .to(elem_dtype)
+                            .ir_value(),
+                            dk_store_rsrc,
+                            fx.Int32(fx.Index(kv_row_g) * fx.Index(D_QK) + d_col_abs0),
+                        )
+                    if const_expr(not HSTU_SHARED):
+                        if n_ok & (d_col_abs0 < fx.Index(D_V)):
+                            _bops.buffer_store(
+                                Vec.from_elements(hstu_dv_vals, fx.Float32)
+                                .to(elem_dtype)
+                                .ir_value(),
+                                dv_store_rsrc,
+                                fx.Int32(
+                                    fx.Index(kv_row_g) * fx.Index(D_V) + d_col_abs0
+                                ),
+                            )
+                elif const_expr(not (_dvdk_atomic and not _use_ck_scope_dvdk)):
                     if n_ok & d_ok0:
                         dk_vals = [
                             fx.Float32(
@@ -2335,6 +2926,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         Dropout: fx.Tensor,
         dropout_threshold: fx.Int32,
         dropout_rp: fx.Float32,
+        hstu_targets: fx.Tensor,
+        hstu_max_attn_len: fx.Int32,
+        hstu_contextual_seq_len: fx.Int32,
+        hstu_full_attn_size: fx.Int32,
         stream: fx.Stream,
     ):
         from flydsl._mlir import ir
@@ -2352,6 +2947,26 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
         # dV/dK partials combined via atomic-add. varlen: B already collapsed to 1 by
         # the caller.
         grid_x = fx.Int32(fx.Index(B) * fx.Index(H) * num_N_tiles)
+        if const_expr(HSTU_GROUPED):
+            grid_x = fx.Int32(
+                (
+                    (fx.Index(total_m) + fx.Index(BLOCK_N - 1)) // fx.Index(BLOCK_N)
+                    + fx.Index(B)
+                )
+                * fx.Index(H)
+            )
+        if const_expr(HSTU):
+            grid_x = fx.Int32(
+                (fx.Index(grid_x) + fx.Index(7)) // fx.Index(8) * fx.Index(8)
+            )
+        if const_expr(HSTU_SORTED):
+            grid_x = fx.Int32(
+                (fx.Index(B) + fx.Index(7))
+                // fx.Index(8)
+                * fx.Index(8)
+                * fx.Index(H)
+                * num_N_tiles
+            )
         fmha_bwd_dqdkdv_mfma_gfx950_kernel(
             Q,
             K,
@@ -2382,6 +2997,10 @@ def compile_fmha_bwd_dqdkdv_mfma_gfx950(
             Dropout,
             dropout_threshold,
             dropout_rp,
+            hstu_targets,
+            hstu_max_attn_len,
+            hstu_contextual_seq_len,
+            hstu_full_attn_size,
         ).launch(
             grid=(grid_x, 1, 1),
             block=(BLOCK_SIZE, 1, 1),
