@@ -348,8 +348,10 @@ def cross_hstu_attention_bwd(
     With ``shared_kv``, ``dk`` holds dK+dV and ``dv`` is the same tensor as
     ``dk`` (as in the reference): add only one of them to K's gradient.
 
-    ``Out`` (the forward output, optional) is needed by backends that compute
-    ``Delta`` from it.
+    ``Delta`` (optional) is the rowsum of ``Out * dout`` over the head dim, fp32
+    ``[T_q, H]``; MSLK's FlyDSL backward uses it when given. ``Out`` (the
+    forward output, optional) is needed by backends that compute ``Delta``
+    from it (aiter, and MSLK's backward when ``Delta`` is not given).
 
     ``max_seq_len`` and ``max_q_len`` must bound the KV and query sequence
     lengths, as in :func:`cross_hstu_attention_fwd`; with smaller values the
@@ -532,8 +534,8 @@ def grouped_ragged_hstu_attention_fwd(
     packed ``group_q``, ``group_k`` (``[T, H, DimQ]``) and ``group_v``
     (``[T, H, DimV]``); ``seq_offsets`` has ``G * Z + 1`` entries,
     ``group_num_targets`` ``G * Z``, and the per-group settings are ``[G]``
-    integer tensors. ``group_offsets`` contains each group's first token
-    offset and must equal ``seq_offsets[::Z]`` (values are not read in validation).
+    integer tensors. Only the length of ``group_offsets`` is used, so it may be
+    on any device (e.g. CPU sequence-index boundaries ``[0, Z, 2Z, ...]``).
 
     ``attn_scale_tensor`` selects the scale mode: ``None`` uses ``1 /`` the
     group's maximum sequence length; ``[G]`` supplies one scale per group
