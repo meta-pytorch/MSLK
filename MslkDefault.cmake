@@ -156,8 +156,11 @@ if(NOT DEFINED ENV{MSLK_BUILD_HIP_FMHA} OR NOT "$ENV{MSLK_BUILD_HIP_FMHA}" STREQ
 
     hip_add_library(mslk_hip_fmha STATIC
       ${mslk_hip_fmha_sources}
-      ${MSLK_HIP_HCC_LIBRARIES}
       HIPCC_OPTIONS ${HIP_HCC_FLAGS_FMHA})
+
+    if(MSLK_HIP_HCC_LIBRARIES)
+      target_link_libraries(mslk_hip_fmha PRIVATE ${MSLK_HIP_HCC_LIBRARIES})
+    endif()
 
     target_include_directories(mslk_hip_fmha PUBLIC
       ${MSLK_HIP_INCLUDE}

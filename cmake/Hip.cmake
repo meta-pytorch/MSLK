@@ -73,7 +73,25 @@ if(HIP_FOUND)
   # list(APPEND HIP_CXX_FLAGS -D__HIP_NO_HALF_CONVERSIONS__=1)
   list(APPEND HIP_CXX_FLAGS -D__HIP_NO_BFLOAT16_CONVERSIONS__=1)
   list(APPEND HIP_CXX_FLAGS -D__HIP_NO_HALF2_OPERATORS__=1)
-  list(APPEND HIP_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  # Only legacy hipcc-script FindHIP defines HIP_PREPARE_TARGET_COMMANDS
+  # (interpolating CMAKE_CXX_FLAGS as a quoted string into a generated CMake
+  # script); TheRock's FindHIP compiles natively via add_library() /
+  # target_compile_options(), where CMAKE_CXX_FLAGS must be split into list
+  # tokens and CMAKE_HIP_ARCHITECTURES must be OFF so HIP_HCC_FLAGS remains the
+  # single authoritative --offload-arch list for per-target arch subsets.
+  if(COMMAND HIP_PREPARE_TARGET_COMMANDS)
+    set(MSLK_HIP_NATIVE_FINDHIP FALSE)
+  else()
+    set(MSLK_HIP_NATIVE_FINDHIP TRUE)
+  endif()
+  if(MSLK_HIP_NATIVE_FINDHIP)
+    separate_arguments(_mslk_cxx_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
+    list(APPEND HIP_CXX_FLAGS ${_mslk_cxx_flags})
+    unset(_mslk_cxx_flags)
+    set(CMAKE_HIP_ARCHITECTURES OFF)
+  else()
+    list(APPEND HIP_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  endif()
   list(APPEND HIP_CXX_FLAGS -mavx2)
   list(APPEND HIP_CXX_FLAGS -mf16c)
   list(APPEND HIP_CXX_FLAGS -mfma)

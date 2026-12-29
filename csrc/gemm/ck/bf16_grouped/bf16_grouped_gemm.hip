@@ -18,7 +18,7 @@
 
 #include <ATen/ATen.h>
 #if defined(MSLK_ENABLE_MI45X_ATEN_GROUPED_GEMM_FALLBACK)
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/hip/HIPContext.h>
 #endif
 #include <c10/hip/HIPStream.h>
 

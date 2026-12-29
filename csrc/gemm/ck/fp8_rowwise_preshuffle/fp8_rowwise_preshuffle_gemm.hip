@@ -16,7 +16,7 @@
 
 #include <ATen/ATen.h>
 #if defined(MSLK_ENABLE_MI45X_ATEN_GROUPED_GEMM_FALLBACK)
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/hip/HIPContext.h>
 #include <limits>
 #include <string>
 #include "ck/ck.hpp"

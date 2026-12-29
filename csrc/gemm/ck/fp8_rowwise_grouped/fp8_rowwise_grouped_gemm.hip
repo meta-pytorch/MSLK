@@ -8,8 +8,8 @@
 #undef __HIP_NO_HALF_CONVERSIONS__
 #if defined(MSLK_ENABLE_MI45X_ATEN_GROUPED_GEMM_FALLBACK)
 #include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGraphsC10Utils.h>
+#include <ATen/hip/HIPContext.h>
+#include <c10/hip/HIPGraphsC10Utils.h>
 #endif
 #include <cmath>
 #include <cstdlib>
