@@ -79,11 +79,12 @@ def gfx950_tile_defaults(D: int, N: int, gpu_arch: str) -> tuple[int, int]:
 
     Two tile shapes selected by seqlen_k: kM0=32, kN0=128 (small seqlen, N<384)
     and kM0=16, kN0=192 (large seqlen, N>=384 -- the shape that matters for real
-    training workloads, e.g. N=2048).
+    training workloads, e.g. N=2048). D=256 always takes kM0=16 (kN0 is then
+    LDS-clipped to 64).
     """
     is_gfx950 = gpu_arch.startswith("gfx950")
     if is_gfx950:
-        if N >= 384 and D in (128, 256):
+        if D == 256 or (N >= 384 and D == 128):
             block_m, block_n = 16, 192
         else:
             block_m = 32 if D in (64, 128, 256) else 64

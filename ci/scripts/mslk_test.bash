@@ -164,6 +164,7 @@ __configure_mslk_test_rocm () {
     ./attention/dispatch_test.py
     ./attention/fmha/flydsl_backward_graph_test.py
     ./attention/fmha/flydsl_backward_large_test.py
+    ./attention/fmha/flydsl_forward_short_query_test.py
     ./attention/hstu/aiter_backend_test.py
     ./attention/hstu/api_test.py
     ./attention/hstu/dispatch_test.py
@@ -176,12 +177,14 @@ __configure_mslk_test_rocm () {
     ./attention/hstu/lazy_import_test.py
     ./attention/hstu/mslk_backend_test.py
     ./attention/hstu/reference_test.py
+    ./attention/sdpa/sdpa_test.py
   )
   # aiter is optional: run the ops that route to it once more with it switched
   # off, so MSLK's own paths are tested as users without aiter get them.
   export no_aiter_tests=(
     ./aiter/routing_test.py
     ./attention/hstu/*_test.py
+    ./attention/sdpa/sdpa_test.py
   )
 }
 

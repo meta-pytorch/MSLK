@@ -1508,6 +1508,9 @@ class FlashAttnGenericTraits:
     ENABLE_GFX942_DMA: bool
     ENABLE_GFX942_KV_GPFETCH: bool
     ENABLE_WAVE_SPLITK: bool
+    # Each wave walks one K_SUB_N column half of a tile (wave split-K or a
+    # narrow tile).
+    HALF_TILE: bool
     ENABLE_GFX942_VEC_K: bool
     V_PERM_TR: bool
     K_VEC_SIZE: int
@@ -1623,6 +1626,7 @@ class FlashAttnGenericTraits:
             self.ENABLE_GFX942_DMA,
             self.ENABLE_GFX942_KV_GPFETCH,
             self.ENABLE_WAVE_SPLITK,
+            self.HALF_TILE,
             self.ENABLE_GFX942_VEC_K,
             self.V_PERM_TR,
             self.K_VEC_SIZE,
@@ -1670,13 +1674,16 @@ def _make_flash_attn_generic_traits(
     head_dim_qk=None,
     head_dim_v=None,
     force_dma=False,
+    narrow_kv_tile=False,
 ):
     """Build compile-time traits for ``flash_attn_generic``.
 
     ``force_dma`` turns on the gfx950 global->LDS DMA for K/V at any path
     (by default only N128 has it)."""
-    block_n = 64
     k_sub_n = 32
+    # A narrow tile is one K_SUB_N-wide column half: half the K/V LDS, so twice
+    # the workgroups fit on a CU when LDS bounds occupancy (D=256, one wave).
+    block_n = k_sub_n if narrow_kv_tile else 64
     warp_size = 64
     head_dim_qk = head_dim if head_dim_qk is None else int(head_dim_qk)
     head_dim_v = head_dim if head_dim_v is None else int(head_dim_v)
@@ -1803,6 +1810,21 @@ def _make_flash_attn_generic_traits(
     # with paged GQA packing, which paged inputs never combine with them: paged
     # rejects bias, and paged dropout disables GQA packing.
     assert not (enable_wave_splitk and (has_bias or has_dropout))
+    if narrow_kv_tile and (
+        path != "N32"
+        or paged
+        or has_bias
+        or has_dropout
+        or enable_dma
+        or enable_prefetch_3buf
+        or enable_gfx942_kv_gpfetch
+        or enable_wave_splitk
+    ):
+        raise ValueError(
+            "narrow_kv_tile needs the plain N32 path without paging, bias, "
+            "dropout, DMA, prefetch or wave split-K"
+        )
+    half_tile = enable_wave_splitk or bool(narrow_kv_tile)
     enable_gfx942_vec_k = (
         gpu_arch.startswith("gfx942")
         and enable_dma
@@ -2040,6 +2062,7 @@ def _make_flash_attn_generic_traits(
         ENABLE_GFX942_DMA=enable_gfx942_dma,
         ENABLE_GFX942_KV_GPFETCH=enable_gfx942_kv_gpfetch,
         ENABLE_WAVE_SPLITK=enable_wave_splitk,
+        HALF_TILE=half_tile,
         ENABLE_GFX942_VEC_K=enable_gfx942_vec_k,
         V_PERM_TR=v_perm_tr,
         K_VEC_SIZE=k_vec_size,
@@ -2696,6 +2719,9 @@ class GenericFlashAttnContext:
             # K_SUB_N-wide column half of each tile it walks.
             self.wave_q_offset = fx.Index(0)
             self.wave_kv_half = self.wave_id
+        elif const_expr(traits.HALF_TILE):
+            self.wave_q_offset = self.wave_id * traits.ROWS_PER_WAVE
+            self.wave_kv_half = fx.Index(0)
         else:
             self.wave_q_offset = self.wave_id * traits.ROWS_PER_WAVE
             self.wave_kv_half = None
@@ -3881,7 +3907,7 @@ class GenericKvLdsToVgprLoader:
         traits = ctx.traits
         k_hi_offset = traits.K_SUB_N * traits.K_STRIDE
         k_swz_mask = (ctx.lane_mod_32 & fx.Index(traits.K_SWZ_ROWMASK)) << fx.Index(4)
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         # The swizzle depends on lane_mod_32 only, so shifting the base by whole
         # K_SUB_N rows reaches exactly the addresses the `hi` form used.
         if half_only:
@@ -3939,7 +3965,7 @@ class GenericKvLdsToVgprLoader:
         lo = Vec.load(
             ctx.mfma_pack_type, ctx.lds_kv, [self._k_idx(ks, False)]
         ).ir_value()
-        if const_expr(ctx.traits.ENABLE_WAVE_SPLITK):
+        if const_expr(ctx.traits.HALF_TILE):
             return lo, None
         hi = Vec.load(
             ctx.mfma_pack_type, ctx.lds_kv, [self._k_idx(ks, True)]
@@ -3950,7 +3976,7 @@ class GenericKvLdsToVgprLoader:
         ctx = self.ctx
         traits = ctx.traits
         dc, pks = self._pv_steps[step_idx]
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         if const_expr(traits.KV_VECTORIZED):
             # No-major V: one aligned v8 per (dc,pks) half. Lane l reads
             # V[d=dc*32+l%32, n=pks*16+(l//32)*8+0..7] (lo) / +32 (hi).
@@ -4065,7 +4091,7 @@ class GenericGemmHelper:
         depth = traits.QK_PREFETCH_DEPTH
         # Wave-split-K gives this wave one column half: one accumulator, one MFMA
         # per k-step instead of two.
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         s_lo = ctx.c_zero_v16f32
         s_hi = None if half_only else ctx.c_zero_v16f32
         for ks in range_constexpr(traits.K_STEPS_QK):
@@ -4092,7 +4118,7 @@ class GenericGemmHelper:
     ):
         # O += V^T_lo @ P_lo + V^T_hi @ P_hi with interleaved V prefetch.
         traits = self.ctx.traits
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         steps = kv_lds_to_vgpr._pv_steps
         total = kv_lds_to_vgpr.total_pv
         v_lo_cur, v_hi_cur = kv_lds_to_vgpr.read_v_pack(0, v_base)
@@ -4127,7 +4153,7 @@ class GenericSoftmaxHelper:
         return fx.Float32(v_f32).shuffle_xor(ctx.shuf_32_i32, ctx.width_i32)
 
     def split_scores(self, s_acc_lo, s_acc_hi):
-        if const_expr(self.ctx.traits.ENABLE_WAVE_SPLITK):
+        if const_expr(self.ctx.traits.HALF_TILE):
             return [Vec(s_acc_lo)[r] for r in range_constexpr(16)], None
         return _score_pair_to_lists((s_acc_lo, s_acc_hi))
 
@@ -4135,7 +4161,7 @@ class GenericSoftmaxHelper:
         # Column base of this thread's fragment: under wave-split-K wave w owns
         # tile columns [w*K_SUB_N, (w+1)*K_SUB_N) rather than the lo half.
         ctx = self.ctx
-        if const_expr(ctx.traits.ENABLE_WAVE_SPLITK):
+        if const_expr(ctx.traits.HALF_TILE):
             return fx.Int32(kv_start) + fx.Int32(ctx.wave_kv_half) * fx.Int32(
                 ctx.traits.K_SUB_N
             )
@@ -4201,7 +4227,7 @@ class GenericSoftmaxHelper:
         kv_start_i32 = fx.Int32(kv_start)
         # tile_needs_mask is judged over the whole BLOCK_N tile so both waves take
         # the same branch; the per-element bounds use this wave's column base.
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         half_start_i32 = self._half_kv_start(kv_start)
         if const_expr(traits.CAUSAL):
             # tile_needs_mask lets below-diagonal tiles skip the 32 selects; the
@@ -4334,7 +4360,7 @@ class GenericSoftmaxHelper:
         fm_fast = ctx.fm_fast
 
         # Wave-split-K gives this wave 16 scores (its column half), not 32.
-        half_only = const_expr(traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(traits.HALF_TILE)
         if const_expr(os.getenv("FLYDSL_FLASH_ATTN_FUNC_TREE_REDUCE", "0") == "1"):
 
             def _max_pair(a, b):
@@ -4376,7 +4402,7 @@ class GenericSoftmaxHelper:
             m_running, s_raw_lo, s_raw_hi
         )
 
-        half_only = const_expr(ctx.traits.ENABLE_WAVE_SPLITK)
+        half_only = const_expr(ctx.traits.HALF_TILE)
         p_vals_lo = []
         p_vals_hi = None if half_only else []
         local_sum = ctx.c_zero_f

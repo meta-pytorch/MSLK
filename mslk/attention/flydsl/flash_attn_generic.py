@@ -93,6 +93,7 @@ def build_flash_attn_func_module_primary(
     paged_pid_regs=False,
     head_dim_qk=None,
     head_dim_v=None,
+    narrow_kv_tile=False,
 ):
     """Build a generic f16/bf16 flash-attention launcher.
 
@@ -291,6 +292,7 @@ def build_flash_attn_func_module_primary(
         paged_pid_regs=paged_pid_regs,
         head_dim_qk=head_dim_qk,
         head_dim_v=head_dim_v,
+        narrow_kv_tile=narrow_kv_tile,
     )
     # Threads per combine block; a block is the unit of CU assignment, so this
     # sets how many workgroups the combine launches. One wave per block spreads
@@ -794,10 +796,10 @@ def build_flash_attn_func_module_primary(
                     )
                 else:
                     p_packs_lo = softmax_helper.build_p_packs(p_vals_lo)
-                    # Wave-split-K leaves the hi half to the other wave.
+                    # A half tile has no hi half.
                     p_packs_hi = (
                         None
-                        if const_expr(traits.ENABLE_WAVE_SPLITK)
+                        if const_expr(traits.HALF_TILE)
                         else softmax_helper.build_p_packs(p_vals_hi)
                     )
                     o_accs = gemm_helper.gemm2_pv(
@@ -1204,6 +1206,7 @@ def build_flash_attn_func_module_primary(
             num_kv_splits=num_kv_splits,
             head_dim_qk=head_dim_qk,
             head_dim_v=head_dim_v,
+            narrow_kv_tile=narrow_kv_tile,
         )
         _launch_mask = build_flash_attn_func_module_primary(
             num_heads,
@@ -1235,6 +1238,7 @@ def build_flash_attn_func_module_primary(
             num_kv_splits=num_kv_splits,
             head_dim_qk=head_dim_qk,
             head_dim_v=head_dim_v,
+            narrow_kv_tile=narrow_kv_tile,
         )
 
         def _pad_dispatch(*args, **kwargs):
@@ -1246,7 +1250,7 @@ def build_flash_attn_func_module_primary(
                     S_int = int(kwargs["seq_len_kv"])
                 except (TypeError, ValueError):
                     S_int = None
-            if S_int is not None and S_int % 64 == 0:
+            if S_int is not None and S_int % 64 == 0 and S_int > 64:
                 return _launch_skip(*args, **kwargs)
             return _launch_mask(*args, **kwargs)
 

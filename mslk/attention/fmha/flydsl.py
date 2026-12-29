@@ -456,6 +456,7 @@ class FwOp(AttentionFwOpBase):
         cls, inp: Inputs, needs_gradient: bool
     ) -> Tuple[torch.Tensor, Optional[Context]]:
         from mslk.attention.flydsl import flydsl_flash_attn_func
+        from mslk.attention.flydsl.flash_attn_interface import short_q_kv_splits
 
         bias = inp.attn_bias
         causal = isinstance(bias, _CAUSAL_BIAS_TYPES)
@@ -658,18 +659,29 @@ class FwOp(AttentionFwOpBase):
         else:
             Mq = inp.query.shape[1]
             Mkv = inp.key.shape[1]
-            if Mq != Mkv:
-                # Dense cross-attention: the dense kernel does not support
-                # Mq != Mkv, so route through the varlen path with synthetic
-                # per-batch cu_seqlens.
+            if Mq != Mkv and not (
+                bias is None
+                and inp.p == 0.0
+                and short_q_kv_splits(
+                    inp.query.shape[0],
+                    inp.query.shape[2],
+                    Mq,
+                    Mkv,
+                    Dqk_pad,
+                    inp.query.device,
+                )
+                > 1
+            ):
+                # Dense cross-attention runs on the varlen path with synthetic
+                # per-batch cu_seqlens, except where the dense kernel splits KV.
                 B = inp.query.shape[0]
                 device = inp.query.device
                 q, k, v = _flatten_qkv()
                 cu_q = torch.arange(
-                    0, (B + 1) * Mq, Mq, device=device, dtype=torch.int32
+                    0, (B + 1) * Mq, Mq, dtype=torch.int32, device=device
                 )
                 cu_kv = torch.arange(
-                    0, (B + 1) * Mkv, Mkv, device=device, dtype=torch.int32
+                    0, (B + 1) * Mkv, Mkv, dtype=torch.int32, device=device
                 )
                 _set_varlen_kw(cu_q, cu_kv, Mq, Mkv, True)
                 if isinstance(bias, _TOP_LEFT_CAUSAL_TYPES):
@@ -1496,8 +1508,10 @@ def _flydsl_bwd(
             dV = dkv_alloc(alloc_n * H, Dv, device=device, dtype=dtype)
             dK_out, dV_out = _as_i16(dK), _as_i16(dV)
         else:
-            dV_out = torch.zeros(alloc_n * H, D, device=device, dtype=torch.float32)
-            dK_out = torch.zeros(alloc_n * H, D, device=device, dtype=torch.float32)
+            # Dense MHA: the kernel stores every dV/dK element, so skip the fill.
+            dkv_alloc = torch.empty if not varlen and heads_per_kv == 1 else torch.zeros
+            dV_out = dkv_alloc(alloc_n * H, D, device=device, dtype=torch.float32)
+            dK_out = dkv_alloc(alloc_n * H, D, device=device, dtype=torch.float32)
         args_gfx950 = (
             Q_4d,
             K_4d,
@@ -1671,18 +1685,13 @@ def _flydsl_bwd(
             dk = dK.view(out_b, out_n, H, Dqk)
             dv = dV.view(out_b, out_n, H, Dv)
         else:
-            dk = (
-                dK_out.view(out_b, out_n, H, D)[..., :Dqk]
-                .unflatten(2, (H_kv, heads_per_kv))
-                .sum(3)
-                .to(dtype)
-            )
-            dv = (
-                dV_out.view(out_b, out_n, H, D)[..., :Dv]
-                .unflatten(2, (H_kv, heads_per_kv))
-                .sum(3)
-                .to(dtype)
-            )
+            dk = dK_out.view(out_b, out_n, H, D)[..., :Dqk]
+            dv = dV_out.view(out_b, out_n, H, D)[..., :Dv]
+            if heads_per_kv > 1:
+                dk = dk.unflatten(2, (H_kv, heads_per_kv)).sum(3)
+                dv = dv.unflatten(2, (H_kv, heads_per_kv)).sum(3)
+            dk = dk.to(dtype)
+            dv = dv.to(dtype)
         # Drop the trailing sink element before reshaping; it absorbed the
         # stores from masked-off tail lanes and is not part of the gradient.
         if emit_dbias:
