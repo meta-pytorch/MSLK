@@ -445,7 +445,7 @@ class Context:
     lse: torch.Tensor
     out: torch.Tensor
     # NOTE: If `rng_state` is set, `op_bw` should be set as well
-    # as the randomness is backend-dependant
+    # as the randomness is backend-dependent
     op_bw: Optional[Type["AttentionBwOpBase"]] = None
     rng_state: Optional[Any] = None
     qkv_share_storage: bool = False
@@ -461,6 +461,18 @@ class Context:
         elif force_pad_inf and self.out.shape[1] != lse.shape[2]:
             lse[:, :, self.out.shape[1] :].fill_(math.inf)
         return lse
+
+
+def _new_packed_grads(
+    query: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    dq, dk and dv as slices of one `[..., 3, H, K]` tensor, for a kernel to write
+    into when `Context.qkv_share_storage` is set, so that the backward of
+    `unbind` returns a view of it instead of calling `torch.stack`.
+    """
+    dqkv = query.new_empty((*query.shape[:-2], 3, *query.shape[-2:]))
+    return dqkv.unbind(-3)
 
 
 @dataclass
