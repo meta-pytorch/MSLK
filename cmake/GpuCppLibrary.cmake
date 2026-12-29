@@ -229,7 +229,6 @@ function(gpu_cpp_library)
         hip_add_library(${lib_name} ${args_TYPE}
             ${lib_sources_hipified}
             ${args_OTHER_SRCS}
-            ${MSLK_HIP_HCC_LIBRARIES}
             HIPCC_OPTIONS ${HIP_HCC_FLAGS} ${args_HIPCC_FLAGS})
 
         # Append ROCM includes
@@ -292,6 +291,9 @@ function(gpu_cpp_library)
         list(APPEND library_dependencies
             CUDA::cublas
             CUDA::cublasLt)
+    elseif(MSLK_HIP_HCC_LIBRARIES)
+        list(APPEND library_dependencies
+            ${MSLK_HIP_HCC_LIBRARIES})
     endif()
 
     BLOCK_PRINT(

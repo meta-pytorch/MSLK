@@ -484,17 +484,35 @@ class MSLKBuild:
                 ]
             )
 
+        extra_flags: dict[str, list[str]] = {
+            "-DCMAKE_C_FLAGS": [],
+            "-DCMAKE_CXX_FLAGS": [],
+        }
+        extra_cmake_args: list[str] = []
+        # Pass CMake args attached to the setup.py call over to the CMake invocation,
+        # merging caller -DCMAKE_C_FLAGS= / -DCMAKE_CXX_FLAGS= into our base flags
+        # so -DROCM_VERSION and debug defines are not clobbered by a duplicate -D.
+        for arg in self.other_args:
+            key, sep, val = arg.partition("=")
+            base_key = key.split(":", 1)[0]
+            if sep and base_key in extra_flags:
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1].strip()
+                if val:
+                    extra_flags[base_key].append(val)
+            elif arg.startswith("-D"):
+                extra_cmake_args.append(arg)
+
+        merged_c = " ".join(cxx_flags + extra_flags["-DCMAKE_C_FLAGS"])
+        merged_cxx = " ".join(cxx_flags + extra_flags["-DCMAKE_CXX_FLAGS"])
         cmake_args.extend(
             [
-                f"-DCMAKE_C_FLAGS='{' '.join(cxx_flags)}'",
-                f"-DCMAKE_CXX_FLAGS='{' '.join(cxx_flags)}'",
+                f"-DCMAKE_C_FLAGS='{merged_c}'",
+                f"-DCMAKE_CXX_FLAGS='{merged_cxx}'",
             ]
         )
-
-        # Pass CMake args attached to the setup.py call over to the CMake invocation
-        for arg in self.other_args:
-            if arg.startswith("-D"):
-                cmake_args.append(arg)
+        cmake_args.extend(extra_cmake_args)
 
         print(f"[SETUP.PY] Passing CMake arguments: {cmake_args}")
         return cmake_args
@@ -505,20 +523,37 @@ class RocmUtils:
 
     @classmethod
     def version_int(cls) -> int:
-        version_string = os.environ.get("BUILD_ROCM_VERSION")
-        if not version_string:
-            version_string = torch.version.hip
+        version_string = (
+            os.environ.get("BUILD_ROCM_VERSION")
+            or getattr(torch.version, "rocm", None)
+            or torch.version.hip
+        )
         if not version_string:
             raise ValueError(
                 "BUILD_ROCM_VERSION is not set in the environment and "
-                "torch.version.hip is not available!"
+                "torch.version.rocm / torch.version.hip are not available!"
             )
 
         version_arr = version_string.split(".")
-        if len(version_arr) < 2:
-            raise ValueError(f"ROCm version '{version_string}' is not in X.Y format!")
+        if len(version_arr) < 2 or not (
+            version_arr[0].isdigit() and version_arr[1].isdigit()
+        ):
+            raise ValueError(
+                f"ROCm version '{version_string}' is not in numeric X.Y[.Z] format!"
+            )
 
-        return int(f"{version_arr[0]:<02}{version_arr[1]:<03}")
+        major = int(version_arr[0])
+        minor = int(version_arr[1])
+        if minor >= 100:
+            raise ValueError(
+                f"ROCm minor version out of range (< 100) in '{version_string}'!"
+            )
+        patch = 0
+        if len(version_arr) >= 3 and version_arr[2].isdigit():
+            parsed_patch = int(version_arr[2])
+            if parsed_patch < 100:
+                patch = parsed_patch
+        return major * 10000 + minor * 100 + patch
 
 
 class CudaUtils:

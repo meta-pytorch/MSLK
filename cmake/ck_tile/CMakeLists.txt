@@ -41,9 +41,13 @@ configure_file("${CK_ROOT}/include/ck/config.h.in" "${CMAKE_CURRENT_BINARY_DIR}/
 include_directories("${CK_ROOT}/include" "${CK_ROOT}/library/include"
   "${CMAKE_CURRENT_BINARY_DIR}/include")
 add_compile_definitions(CK_CMAKE_GPU_TARGET_IDS=0x1250 USE_NEW_UNIFIED_FRAMEWORK=0
-  CK_TILE_USE_WMMA=1 CK_TILE_USE_OCP_FP8)
+  CK_USE_GFX1250=1 CK_TILE_USE_WMMA=1 CK_TILE_USE_OCP_FP8)
 # CK inline assembly operands require constant folding, including in Debug builds.
-add_compile_options(-O3 -fbracket-depth=1024 -Wno-undefined-func-template)
+# CK's top-level CMakeLists sets full AMDGPU inlining (required for gfx1250
+# qr_tdm_sched kernels); mirror it here since 01_fmha is added directly.
+add_compile_options(-O3 -fbracket-depth=1024 -Wno-undefined-func-template
+  "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-early-inline-all=true>"
+  "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-function-calls=false>")
 add_subdirectory("${CK_ROOT}/example/ck_tile/01_fmha" "instances")
 
 set(bridge_sources

@@ -24,22 +24,38 @@ if(MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM)
     add_link_options(-B${ROCM_PATH}/llvm/bin/ -fuse-ld=lld)
   endif()
 
-  # Configure compiler for HIP
+  # Configure compiler for HIP.
+  # MSLK_HIP_NATIVE_FINDHIP (set in Hip.cmake) distinguishes TheRock's native
+  # FindHIP (target_compile_options() needs SHELL: prefixes so CMake keeps
+  # -mllvm pairs adjacent and quotes around flags containing '#') from legacy
+  # hipcc-script FindHIP (which expands HIPCC_OPTIONS inside a generated script).
   list(APPEND HIP_HCC_FLAGS
-    " \"-Wno-#pragma-messages\" "
-    " \"-Wno-#warnings\" "
     -fclang-abi-compat=17
     -Wno-cuda-compat
     -Wno-deprecated-declarations
     -Wno-format
     -Wno-ignored-attributes
     -Wno-unused-result
-    # Below flags are required for strong CK performance
-    # on certain kernel instances
-    # Reduce register spillage on certain kernels
-    -mllvm -enable-post-misched=0
-    -mllvm -greedy-reverse-local-assignment=1
     -fhip-new-launch-api)
+  if(MSLK_HIP_NATIVE_FINDHIP)
+    list(APPEND HIP_HCC_FLAGS
+      "-Wno-#pragma-messages"
+      "-Wno-#warnings"
+      # Below flags are required for strong CK performance
+      # on certain kernel instances
+      # Reduce register spillage on certain kernels
+      "SHELL:-mllvm -enable-post-misched=0"
+      "SHELL:-mllvm -greedy-reverse-local-assignment=1")
+  else()
+    list(APPEND HIP_HCC_FLAGS
+      " \"-Wno-#pragma-messages\" "
+      " \"-Wno-#warnings\" "
+      # Below flags are required for strong CK performance
+      # on certain kernel instances
+      # Reduce register spillage on certain kernels
+      -mllvm -enable-post-misched=0
+      -mllvm -greedy-reverse-local-assignment=1)
+  endif()
 
   # is this hipify v2?
   execute_process(

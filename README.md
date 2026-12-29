@@ -96,7 +96,7 @@ python setup.py install
 ### **ROCm Build**
 ```bash
 # Creates a conda environment and installs dependencies (ROCm variant).
-# BUILD_ROCM_VERSION must match torch.version.hip.
+# BUILD_ROCM_VERSION must match torch.version.rocm (torch.version.hip on older PyTorch).
 BUILD_VARIANT=rocm BUILD_ROCM_VERSION=7.1 ./ci/integration/mslk_oss_build.bash
 # After the initial setup, activate the env and iterate faster
 # (gfx942 = MI300, gfx950 = MI350; comma-separate lists for multiple archs):
