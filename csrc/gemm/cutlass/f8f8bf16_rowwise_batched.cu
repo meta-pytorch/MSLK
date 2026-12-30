@@ -93,7 +93,7 @@ at::Tensor dispatch_fp8_rowwise_batched_kernel(
       }
     } else {
       if ((ceildiv(M, 64 * 2) * ceildiv(N, 128 * 1)) <=
-          kNumSMsForGB200 /
+          kNumSMsForH100 /
               cute::size(
                   cute::Shape<cute::Int<1>, cute::Int<2>, cute::Int<1>>{})) {
         return f8f8bf16_rowwise_batched_64_128_128_1_2_1_9_f(
